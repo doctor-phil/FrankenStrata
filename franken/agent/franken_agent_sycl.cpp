@@ -307,6 +307,70 @@ public:
         }
         std::fprintf(stderr, "franken-agent-sycl: verified slot 0, resident %zu experts (%.2f GiB VRAM, %s slots)\n",
                      out_loaded.size(), cache_.gib(), use_uniform ? "uniform" : "sized");
+
+        // Warm up one representative resident expert per distinct (gu_type, d_type, had_gu, had_d)
+        // layer format across 1-, 2-, and 3-row dispatches BEFORE posting OPEN_ACK so Level Zero
+        // per-kernel module loads complete upfront instead of causing 2-20 ms cold-start spikes
+        // on round 0 that trigger salvages or poison the online cost model.
+        struct FmtKey {
+            int gu_type = 0, d_type = 0;
+            bool had_gu = false, had_d = false;
+            bool operator==(const FmtKey& o) const {
+                return gu_type == o.gu_type && d_type == o.d_type &&
+                       had_gu == o.had_gu && had_d == o.had_d;
+            }
+        };
+        std::vector<std::pair<FmtKey, std::pair<int32_t, int32_t>>> warm_targets;
+        if (lay.native) {
+            for (const auto& [l, e] : out_loaded) {
+                const cpu::NativeFmt& f = lay.fmt[size_t(l)];
+                const FmtKey key{f.gu_type, f.d_type, f.had_gu, f.had_d};
+                bool dup = false;
+                for (const auto& wt : warm_targets) {
+                    if (wt.first == key) { dup = true; break; }
+                }
+                if (!dup) warm_targets.push_back({key, {l, e}});
+            }
+        } else {
+            warm_targets.push_back({FmtKey{}, out_loaded.front()});
+        }
+
+        const uint64_t wt0 = fi::now_ns();
+        const int32_t max_r = std::min<int32_t>(3, std::min<int32_t>(int32_t(cap_tok_), int32_t(cap_ent_)));
+        std::vector<float> warm_x(size_t(std::max(1, max_r)) * size_t(g_.n_embd), 0.0f);
+        std::vector<uint8_t> warm_q8(
+            size_t(std::max(1, max_r)) * size_t(g_.n_embd / 32) * fw::kQ8_1BlockBytes, 0);
+        std::vector<float> warm_out(size_t(std::max(1, max_r)) * size_t(g_.n_embd), 0.0f);
+        for (const auto& [key, le] : warm_targets) {
+            const int32_t wl = le.first;
+            const int32_t we = le.second;
+            const bool can_q8 = lay.native && !key.had_gu;
+            for (int32_t r = 1; r <= max_r; ++r) {
+                int32_t wids[3] = {we, we, we};
+                int32_t wkind[3] = {3, 3, 3};
+                std::string werr;
+                if (r == 1) {
+                    // Warm FP32 quantize/hadamard + 1-row expert kernel.
+                    if (!compute_slot_ex(wl, 1, 1, wids, wkind, warm_x.data(),
+                                         fw::kDescFlagCompactOut, warm_out.data(), werr)) {
+                        std::fprintf(stderr, "franken-agent-sycl: warmup warning (L%d fp32 r=1): %s\n",
+                                     wl, werr.c_str());
+                    }
+                }
+                const uint32_t flags = can_q8
+                    ? (fw::kDescFlagActQ8_1 | fw::kDescFlagCompactOut)
+                    : fw::kDescFlagCompactOut;
+                const void* xptr = can_q8 ? static_cast<const void*>(warm_q8.data())
+                                          : static_cast<const void*>(warm_x.data());
+                if (!compute_slot_ex(wl, r, 1, wids, wkind, xptr, flags, warm_out.data(), werr)) {
+                    std::fprintf(stderr, "franken-agent-sycl: warmup warning (L%d r=%d): %s\n",
+                                 wl, r, werr.c_str());
+                }
+            }
+        }
+        const double warm_ms = double(fi::now_ns() - wt0) / 1e6;
+        std::fprintf(stderr, "franken-agent-sycl: warmed %zu format(s) (1..%d rows) in %.1f ms\n",
+                     warm_targets.size(), max_r, warm_ms);
         return true;
     }
 

@@ -194,6 +194,7 @@ bool load_cold_dram_blobs(const std::string& pack_dir, const std::string& native
 }
 
 void benchmark_cpu(const std::vector<ColdBlobEntry>& blobs, bool native,
+                   const cpu::NativeFmt* explicit_fmt,
                    int32_t H, int iters, int threads, pr::CpuProfile& out) {
     const cpu::CpuTopology topo = cpu::detect_cpu_topology(/*skip_first=*/true);
     out.cpu_model = cpu::cpu_name();
@@ -203,6 +204,10 @@ void benchmark_cpu(const std::vector<ColdBlobEntry>& blobs, bool native,
 
     cpu::ExpertPool pool(threads, /*pin=*/false, /*host_works=*/true);
     const cpu::ExpertLayout& lay = cpu::expert_layout();
+    const cpu::NativeFmt* nfmt = explicit_fmt != nullptr
+        ? explicit_fmt
+        : (native && !lay.fmt.empty() ? &lay.fmt[0] : nullptr);
+    const bool use_native = (nfmt != nullptr);
 
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.0f, 0.5f);
@@ -211,9 +216,9 @@ void benchmark_cpu(const std::vector<ColdBlobEntry>& blobs, bool native,
 
     cpu::ActQ act{};
     std::vector<uint8_t> nact(cpu::kNativeActBytes, 0);
-    if (native && cpu::q2_native_kernels(lay.fmt[0].gu_type)) cpu::act_quant_any(x.data(), H, act);
-    else if (native) cpu::native_quant_act(lay.fmt[0], x.data(), nact.data());
-    else cpu::act_quant_q8_1(x.data(), H, act);
+    if (use_native && cpu::q2_native_kernels(nfmt->gu_type)) cpu::act_quant_any(x.data(), H, act);
+    else if (use_native) cpu::native_quant_act(*nfmt, x.data(), nact.data());
+    else cpu::act_quant_any(x.data(), H, act);
 
     std::vector<float> out_buf(size_t(16) * size_t(H), 0.0f);
     const int batch_sizes[4] = {1, 2, 4, 8};
@@ -231,7 +236,7 @@ void benchmark_cpu(const std::vector<ColdBlobEntry>& blobs, bool native,
                 jobs[size_t(i)].blob = blob.bytes.data();
                 jobs[size_t(i)].nt = 1;
                 jobs[size_t(i)].act[0] = &act;
-                jobs[size_t(i)].nact[0] = native ? nact.data() : nullptr;
+                jobs[size_t(i)].nact[0] = use_native ? nact.data() : nullptr;
                 jobs[size_t(i)].out[0] = out_buf.data() + size_t(i) * size_t(H);
                 jobs[size_t(i)].fmt = nullptr;
             }
@@ -239,7 +244,7 @@ void benchmark_cpu(const std::vector<ColdBlobEntry>& blobs, bool native,
         // Warmup
         for (int w = 0; w < 3; ++w) {
             fill_jobs();
-            if (native) pool.run_split_multi_native(lay.fmt[0], jobs.data(), n);
+            if (use_native) pool.run_split_multi_native(*nfmt, jobs.data(), n);
             else pool.run_split_multi(jobs.data(), n);
         }
         std::vector<double> samples;
@@ -247,7 +252,7 @@ void benchmark_cpu(const std::vector<ColdBlobEntry>& blobs, bool native,
         for (int it = 0; it < iters; ++it) {
             fill_jobs();
             const uint64_t t0 = fi::now_ns();
-            if (native) pool.run_split_multi_native(lay.fmt[0], jobs.data(), n);
+            if (use_native) pool.run_split_multi_native(*nfmt, jobs.data(), n);
             else pool.run_split_multi(jobs.data(), n);
             const uint64_t t1 = fi::now_ns();
             samples.push_back(double(t1 - t0) / 1e6);
@@ -296,7 +301,38 @@ bool benchmark_agent(const std::string& raw_spec,
     out.recommended_slots = adv_slots;
     out.vram_usable_bytes = uint64_t(adv_slots) * avg_blob_bytes;
     out.vram_total_bytes = out.vram_usable_bytes;
-    if (tier.open_fill_ms() > 0.0 && tier.open_fill_bytes() > 0) {
+
+    // Measure RAM-warm RAM->GPU H2D move bandwidth using DEMOTE + PROMOTE round-trips
+    // on experts that OPEN just loaded (so their GGUF pages are already hot in OS page
+    // cache and one-time kernel warmup / cold SSD reads do not bias C_move).
+    std::vector<double> move_samples;
+    const int32_t probe_n = std::min<int32_t>(16, int32_t(tier.resident()));
+    if (probe_n > 0) {
+        for (int32_t m = -2; m < probe_n; ++m) {  // 2 warmup moves + probe_n timed moves
+            const int32_t pe = (m < 0 ? 0 : m) % int32_t(tier.resident());
+            if (!tier.holds(0, pe)) continue;
+            if (!tier.send_demote(0, pe)) break;
+            const uint64_t mt0 = fi::now_ns();
+            if (!tier.send_promote(0, pe)) break;
+            const uint64_t wait_dl = mt0 + 5000000000ull;
+            while (tier.has_pending_promote(0, pe) && fi::now_ns() < wait_dl) {
+                if (!tier.poll_control_acks()) break;
+                ::usleep(50);
+            }
+            const uint64_t mt1 = fi::now_ns();
+            if (!tier.holds(0, pe)) break;
+            if (m >= 0) {
+                move_samples.push_back(double(mt1 - mt0) / 1e6);
+            }
+        }
+    }
+    const uint64_t l0_blob_b = !blob_bytes.empty() && blob_bytes[0] > 0 ? blob_bytes[0] : avg_blob_bytes;
+    if (!move_samples.empty()) {
+        const double med_move_ms = median_of(move_samples);
+        if (med_move_ms > 0.0) {
+            out.pcie_h2d_gbps = double(l0_blob_b) / (med_move_ms * 1e6);
+        }
+    } else if (tier.open_fill_ms() > 0.0 && tier.open_fill_bytes() > 0) {
         out.pcie_h2d_gbps = double(tier.open_fill_bytes()) / (tier.open_fill_ms() * 1e6);
     }
 
@@ -368,9 +404,40 @@ int main(int argc, char** argv) {
     double primary_a_ms = 0.0, primary_b_ms = 0.0;
     uint32_t primary_slots = 0;
 
-    for (int i = 1; i + 1 < argc; i += 2) {
+    auto print_usage = [] {
+        std::printf(
+            "usage: franken-profile [options]\n"
+            "  --pack DIR              Pack directory (optional; synthetic Q2_0 fallback if omitted)\n"
+            "  --native SHARD1.gguf    Native GGUF shard 1 (when pack has no experts.bin)\n"
+            "  --agent SHM[,slots=N]   Foreign-vendor agent shm segment to probe (repeatable; requires --pack)\n"
+            "  --out FILE              Output JSON path (default: franken-hw-profile.json)\n"
+            "  --layers N              Number of layers (default: 48)\n"
+            "  --experts N             Experts per layer (default: 256)\n"
+            "  --k N                   Active experts per token (default: 10)\n"
+            "  --embd N                Hidden dimension (default: 2560)\n"
+            "  --iters N               Timed iterations per batch size (default: 25)\n"
+            "  --threads N             CPU worker threads (default: auto)\n"
+            "  --wait-ms MS            Agent HELLO timeout in ms (default: 60000)\n"
+            "  --primary-vendor NAME   Optional primary GPU vendor for TierPlan summary\n"
+            "  --primary-name NAME     Optional primary GPU device name\n"
+            "  --primary-vram-gib GIB  Optional primary GPU VRAM in GiB\n"
+            "  --primary-slots N       Optional primary GPU resident slot count\n"
+            "  --primary-ms A,B        Optional primary GPU linear latency model (ms)\n"
+            "  -h, --help              Show this help and exit\n");
+    };
+
+    for (int i = 1; i < argc; ) {
         const std::string a = argv[i];
+        if (a == "-h" || a == "--help") {
+            print_usage();
+            return 0;
+        }
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "franken-profile: missing value for argument: %s\n", a.c_str());
+            return 2;
+        }
         const std::string v = argv[i + 1];
+        i += 2;
         if (a == "--pack") pack_dir = v;
         else if (a == "--native") native_gguf = v;
         else if (a == "--agent") agent_specs.push_back(v);
@@ -412,6 +479,8 @@ int main(int argc, char** argv) {
     std::string err;
     bool native = false;
     bool layer0_no_had_gu = false;
+    cpu::NativeFmt synthetic_fmt{};
+    const cpu::NativeFmt* explicit_fmt = nullptr;
     std::vector<uint64_t> blob_bytes(static_cast<size_t>(n_layers), static_cast<uint64_t>(cpu::BLOB));
     fw::PackIdentity pack_id{};
     std::vector<ColdBlobEntry> cpu_blobs;
@@ -440,12 +509,23 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "franken-profile: --agent requires --pack <dir> so agent and profiler share PackIdentity\n");
             return 2;
         }
+        // Use native ggml-cpu IQ3_S/IQ4_NL synthetic blobs when available so non-AVX-512
+        // CPUs (e.g. Zen 3 AVX-2) run safely instead of invoking AVX-512-only s2 kernels.
+        size_t syn_blob_bytes = cpu::BLOB;
+        std::string ferr;
+        if (cpu::native_experts_available() &&
+            cpu::native_fmt(/*gu_type=*/21, /*d_type=*/20, n_embd,
+                            strata::core::kCompiledGeometry.n_ff, synthetic_fmt, ferr)) {
+            explicit_fmt = &synthetic_fmt;
+            syn_blob_bytes = synthetic_fmt.bytes;
+            std::fill(blob_bytes.begin(), blob_bytes.end(), uint64_t(syn_blob_bytes));
+        }
         std::mt19937 rng(123);
-        const size_t n_syn = size_t((kColdDramBytes + cpu::BLOB - 1) / cpu::BLOB);
+        const size_t n_syn = size_t((kColdDramBytes + syn_blob_bytes - 1) / syn_blob_bytes);
         cpu_blobs.resize(n_syn);
         for (auto& entry : cpu_blobs) {
             entry.layer = 0;
-            entry.bytes.assign(cpu::BLOB, 0);
+            entry.bytes.assign(syn_blob_bytes, 0);
             for (size_t i = 0; i < entry.bytes.size(); i += 17) entry.bytes[i] = uint8_t(rng() & 0xffu);
         }
     }
@@ -457,9 +537,9 @@ int main(int argc, char** argv) {
     uint64_t cold_ws_bytes = 0;
     for (const auto& cb : cpu_blobs) cold_ws_bytes += cb.bytes.size();
     std::printf("franken-profile: benchmarking host CPU (%s, %zu cold blobs = %.1f MiB > L3, %d iters/batch)...\n",
-                native ? "native IQ" : "canonical s2", cpu_blobs.size(),
-                double(cold_ws_bytes) / 1048576.0, iters);
-    benchmark_cpu(cpu_blobs, native, n_embd, iters, cpu_threads, prof.cpu);
+                native ? "native IQ" : (explicit_fmt ? "synthetic native IQ" : "canonical s2"),
+                cpu_blobs.size(), double(cold_ws_bytes) / 1048576.0, iters);
+    benchmark_cpu(cpu_blobs, native, explicit_fmt, n_embd, iters, cpu_threads, prof.cpu);
 
     if (!primary_vendor.empty()) {
         pr::GpuProfile pg{};
