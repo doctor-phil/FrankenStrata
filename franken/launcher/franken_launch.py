@@ -11,12 +11,14 @@ clean process-group teardown and /dev/shm cleanup on exit or error.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -297,11 +299,14 @@ def select_tier_plan(
 
     prof_t4, prof_slots = _load_profile_scores(profile_path)
     vendor_rank = {"cuda": 0, "hip": 1, "sycl": 2}
+    # Only rank by profiled T(4) when every candidate vendor has a measured latency;
+    # agent-only profiles leave primary:0 at 0.0 ms and must not demote the primary GPU.
+    use_prof_t4 = bool(candidates) and all(g.vendor in prof_t4 for g in candidates)
 
     def sort_key(g: DiscoveredGpu):
         # Lower key = better Primary candidate.
         pref = 0 if (preferred_primary and g.vendor == preferred_primary.lower()) else 1
-        if g.vendor in prof_t4:
+        if use_prof_t4:
             return (pref, 0, prof_t4[g.vendor], -g.vram_bytes, g.index)
         return (pref, 1, vendor_rank.get(g.vendor, 9), -g.vram_bytes, g.index)
 
@@ -383,7 +388,7 @@ def build_agent_command(
     spec: AgentLaunchSpec,
     pack_dir: str,
     native_gguf: str | None = None,
-    wait_ms: int = 90000,
+    wait_ms: int = 180000,
     bundle_dir: Path | None = None,
     repo_root: Path = REPO_ROOT,
     docker_container_name: str | None = None,
@@ -494,7 +499,7 @@ class AgentSupervisor:
         bundle_dir: Path | None = None,
         repo_root: Path = REPO_ROOT,
         shm_dir: Path | str = "/dev/shm",
-        wait_ms: int = 90000,
+        wait_ms: int = 180000,
         log_dir: Path | None = None,
     ) -> None:
         self.specs = list(specs)
@@ -595,6 +600,7 @@ def run_hardware_profiler(
     out_path: Path,
     bundle_dir: Path | None = None,
     repo_root: Path = REPO_ROOT,
+    quiet_stdout: bool = False,
 ) -> int:
     """Runs franken-profile against the planned agents and writes franken-hw-profile.json."""
     prof_bin, prof_env = resolve_binary("franken-profile", bundle_dir=bundle_dir, repo_root=repo_root)
@@ -630,14 +636,215 @@ def run_hardware_profiler(
 
     with AgentSupervisor(probe_specs, pack_dir=pack_dir, native_gguf=native_gguf,
                          bundle_dir=bundle_dir, repo_root=repo_root):
-        res = subprocess.run(cmd, env=prof_env, check=False)
+        res = subprocess.run(
+            cmd,
+            env=prof_env,
+            stdout=sys.stderr if quiet_stdout else None,
+            check=False,
+        )
         return res.returncode
+
+
+def normalize_cli_argv(argv: Sequence[str]) -> list[str]:
+    """Normalizes friendly subcommand aliases (e.g. `serve ...` -> `--serve-http ...`)."""
+    args = list(argv)
+    if args and args[0] == "serve":
+        args = ["--serve-http", *args[1:]]
+    return args
+
+
+def _strip_separator(argv: Sequence[str]) -> list[str]:
+    """Removes the first standalone '--' separator while preserving surrounding flags."""
+    out = list(argv)
+    try:
+        out.remove("--")
+    except ValueError:
+        pass
+    return out
+
+
+def _resolve_server_python(repo_root: Path = REPO_ROOT) -> str:
+    """Picks a Python interpreter able to run terminal/serve/server.py (needs jinja2)."""
+    if importlib.util.find_spec("jinja2") is not None:
+        return sys.executable
+    for cand in (
+        repo_root / ".venv" / "bin" / "python",
+        repo_root / "terminal" / ".venv" / "bin" / "python",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return sys.executable
+
+
+def build_serve_http_config(
+    *,
+    pack_dir: str,
+    engine_args: Sequence[str],
+    launcher_flags: Sequence[str] = (),
+    wrapper_exe: Path | None = None,
+    tokenizer_dir: str | Path | None = None,
+    model_name: str | None = None,
+    backend: str = "hip",
+    host: str = "127.0.0.1",
+    cwd: Path | str | None = None,
+    log_path: Path | str | None = None,
+) -> dict:
+    """Builds a Strata serve config JSON that invokes franken_launch.py in stdout-clean --serve mode."""
+    pack_path = Path(pack_dir)
+    resolved_tok = Path(tokenizer_dir) if tokenizer_dir else (pack_path / "tokenizer")
+    resolved_model = (model_name or "").strip() or pack_path.name or "frankenstrata"
+    clean_engine = [a for a in engine_args if a != "--serve"]
+    wrapper_args = [*launcher_flags, "--", *clean_engine] if launcher_flags else list(clean_engine)
+    exe_path = wrapper_exe if wrapper_exe is not None else Path(__file__).resolve()
+    cfg = {
+        "exe": str(exe_path),
+        "args": wrapper_args,
+        "cwd": str(cwd if cwd is not None else Path.cwd()),
+        "tokenizer": str(resolved_tok),
+        "model_name": resolved_model,
+        "backend": backend or "hip",
+        "host": host,
+    }
+    if log_path is not None:
+        cfg["log"] = str(log_path)
+    return cfg
+
+
+def build_serve_http_command(
+    *,
+    config_path: Path,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    api_key: str | None = None,
+    no_api_key: bool = False,
+    server_script: Path | None = None,
+    server_python: str | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> list[str]:
+    """Builds the argv to launch terminal/serve/server.py for --serve-http."""
+    srv = server_script if server_script is not None else (repo_root / "terminal" / "serve" / "server.py")
+    py = server_python if server_python is not None else _resolve_server_python(repo_root)
+    cmd = [
+        py,
+        str(srv),
+        "--engine", "strata",
+        "--config", str(config_path),
+        "--host", host,
+        "--port", str(port),
+    ]
+    if api_key:
+        cmd.extend(["--api-key", api_key])
+    elif no_api_key:
+        cmd.append("--no-api-key")
+    return cmd
+
+
+def _collect_wrapper_launcher_flags(ns: argparse.Namespace) -> list[str]:
+    """Collects launcher flags that should be forwarded to the inner pass-through wrapper."""
+    flags: list[str] = []
+    if ns.bundle_dir is not None:
+        flags.extend(["--bundle-dir", str(ns.bundle_dir.resolve())])
+    if ns.primary_bin is not None:
+        flags.extend(["--primary-bin", str(ns.primary_bin.resolve())])
+    if ns.primary_vendor is not None:
+        flags.extend(["--primary-vendor", ns.primary_vendor])
+    if ns.agents and ns.agents != "auto":
+        flags.extend(["--agents", ns.agents])
+    if ns.agent_slots > 0:
+        flags.extend(["--agent-slots", str(ns.agent_slots)])
+    if ns.docker_sycl:
+        flags.append("--docker-sycl")
+    if ns.docker_image and ns.docker_image != "strata-sycl-dev:latest":
+        flags.extend(["--docker-image", ns.docker_image])
+    if ns.hw_profile is not None and ns.hw_profile.is_file():
+        flags.extend(["--hw-profile", str(ns.hw_profile.resolve())])
+    if ns.cost_model:
+        flags.extend(["--cost-model", ns.cost_model])
+    if ns.adapt_swaps is not None:
+        flags.extend(["--adapt-swaps", str(ns.adapt_swaps)])
+    if ns.deadline_ms is not None:
+        flags.extend(["--deadline-ms", f"{ns.deadline_ms:g}"])
+    return flags
+
+
+def run_serve_http(
+    ns: argparse.Namespace,
+    plan: LaunchPlan,
+    engine_args: Sequence[str],
+    pack_dir: str,
+    repo_root: Path = REPO_ROOT,
+) -> int:
+    """Generates a serve config JSON and runs terminal/serve/server.py with clean teardown."""
+    server_script = repo_root / "terminal" / "serve" / "server.py"
+    if not server_script.is_file():
+        print(f"franken-strata: cannot find HTTP server script at {server_script}", file=sys.stderr)
+        return 1
+
+    wrapper_flags = _collect_wrapper_launcher_flags(ns)
+    backend = plan.primary.vendor if plan.primary is not None else (ns.primary_vendor or "hip")
+    cfg = build_serve_http_config(
+        pack_dir=pack_dir,
+        engine_args=engine_args,
+        launcher_flags=wrapper_flags,
+        tokenizer_dir=ns.tokenizer,
+        model_name=ns.model_name,
+        backend=backend,
+        host=ns.host,
+        cwd=Path.cwd(),
+        log_path=ns.log_file,
+    )
+
+    temp_cfg_path: Path | None = None
+    if ns.config_out is not None:
+        cfg_path = ns.config_out.resolve()
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    else:
+        fd, raw = tempfile.mkstemp(prefix="franken-serve-", suffix=".json")
+        os.close(fd)
+        temp_cfg_path = Path(raw)
+        temp_cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        cfg_path = temp_cfg_path
+
+    cmd = build_serve_http_command(
+        config_path=cfg_path,
+        host=ns.host,
+        port=ns.port,
+        api_key=ns.api_key,
+        no_api_key=ns.no_api_key,
+        server_script=server_script,
+        repo_root=repo_root,
+    )
+
+    server_proc: subprocess.Popen | None = None
+
+    def _forward_signal(signum, _frame):
+        if server_proc is not None and server_proc.poll() is None:
+            try:
+                server_proc.send_signal(signum)
+            except OSError:
+                pass
+
+    prev_int = signal.signal(signal.SIGINT, _forward_signal)
+    prev_term = signal.signal(signal.SIGTERM, _forward_signal)
+    try:
+        server_proc = subprocess.Popen(cmd, cwd=str(repo_root))
+        return server_proc.wait()
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+        if temp_cfg_path is not None:
+            try:
+                temp_cfg_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="franken-strata",
         description="Unified mixed-hardware launcher for FrankenStrata (AMD HIP + Intel SYCL + NVIDIA CUDA + CPU).",
+        allow_abbrev=False,
     )
     ap.add_argument("--bundle-dir", type=Path, default=None, help="Boxed FrankenStrata bundle directory")
     ap.add_argument("--primary-bin", type=Path, default=None, help="Override path to primary strata executable")
@@ -658,6 +865,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Online latency cost-model dispatch gating (default: on)")
     ap.add_argument("--adapt-swaps", type=int, default=None, help="Override --franken-adapt-swaps N")
     ap.add_argument("--deadline-ms", type=float, default=None, help="Override --franken-deadline-ms MS")
+    ap.add_argument("--serve-http", action="store_true",
+                    help="Start Strata's OpenAI/Anthropic HTTP API server backed by FrankenStrata")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address for --serve-http (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8080, help="HTTP port for --serve-http (default: 8080)")
+    ap.add_argument("--model-name", default=None, help="Model ID exposed on /v1/models for --serve-http")
+    ap.add_argument("--api-key", default=None, help="Optional API key required on /v1/* for --serve-http")
+    ap.add_argument("--no-api-key", action="store_true", help="Serve without an API key for --serve-http")
+    ap.add_argument("--tokenizer", type=Path, default=None,
+                    help="Tokenizer directory override for --serve-http (default: <pack>/tokenizer)")
+    ap.add_argument("--config-out", type=Path, default=None,
+                    help="Optional path to save the generated --serve-http config JSON")
+    ap.add_argument("--log-file", type=Path, default=None,
+                    help="Optional engine stderr log file path for --serve-http")
     ap.add_argument("--plan", action="store_true", help="Print discovered GPUs and launch plan without running")
     ap.add_argument("--json", action="store_true", help="Output --plan as JSON")
     return ap
@@ -672,9 +892,9 @@ def _extract_flag(argv: Sequence[str], flag: str) -> str | None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     ap = build_arg_parser()
-    ns, passthrough = ap.parse_known_args(list(sys.argv[1:] if argv is None else argv))
-    if passthrough and passthrough[0] == "--":
-        passthrough = passthrough[1:]
+    raw_argv = normalize_cli_argv(sys.argv[1:] if argv is None else argv)
+    ns, passthrough = ap.parse_known_args(raw_argv)
+    passthrough = _strip_separator(passthrough)
 
     gpus = discover_gpus()
     shm_prefix = f"/franken_{os.getpid()}"
@@ -742,13 +962,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not pack_dir:
             print("franken-strata: --profile/--reprofile requires --pack <dir>", file=sys.stderr)
             return 2
-        rc = run_hardware_profiler(plan, pack_dir=pack_dir, native_gguf=native_gguf,
-                                   out_path=ns.hw_profile, bundle_dir=ns.bundle_dir)
+        rc = run_hardware_profiler(
+            plan,
+            pack_dir=pack_dir,
+            native_gguf=native_gguf,
+            out_path=ns.hw_profile,
+            bundle_dir=ns.bundle_dir,
+            quiet_stdout=not ns.profile_only,
+        )
         if rc != 0:
             return rc
         plan.profile_path = ns.hw_profile
         if ns.profile_only:
             return 0
+
+    if ns.serve_http:
+        if not pack_dir:
+            print("franken-strata: --serve-http requires --pack <dir>", file=sys.stderr)
+            return 2
+        return run_serve_http(ns, plan, passthrough, pack_dir=pack_dir)
 
     primary_bin = ns.primary_bin
     primary_env = dict(os.environ)

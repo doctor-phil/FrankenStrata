@@ -69,7 +69,38 @@ Measured on the same rig running `Qwen3.8-Flash-Next Coder IQ1_M` (`prompt_deadl
 | Solo Intel Arc Pro B70 32 GB (SYCL AOT, `--expert-cache 5000`) | **55.00** | 273.08 | B70 5k baseline | — |
 | Reverse Mixed B70 + 7900 XTX HIP (cap `5,000` + `3,000` slots, static / CM off) | **52.71** | 273.61 | -4.2% vs B70 5k | 2 |
 
-All capped and deterministic (`STRATA_PREFILL_CPU_SHARE=0`) mixed configurations match solo **64/64** tokens identically, and mid-generation `SIGKILL` of the SYCL agent falls back cleanly to host CPU with zero hangs or NaNs. See **[FRANKENSTRATA.md](FRANKENSTRATA.md)** for full architecture, profiler, dynamic controller, boxed Linux packaging, and usage.
+All capped and deterministic (`STRATA_PREFILL_CPU_SHARE=0`) mixed configurations match solo **64/64** tokens identically, and mid-generation `SIGKILL` of the SYCL agent falls back cleanly to host CPU with zero hangs or NaNs.
+
+### Serving as a Local OpenAI / Anthropic API (Copilot Custom Provider, Claude Code, OpenCode)
+
+Start Strata's HTTP server (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`) backed by FrankenStrata mixed-GPU agents using `strata franken serve` (or `franken-strata serve` / `--serve-http`):
+
+```sh
+python3 terminal/strata.py franken serve \
+  --host 127.0.0.1 --port 8080 \
+  --model-name qwen3.8-flash-next-ud-iq4_xs \
+  --hw-profile /path/to/Strata-data/franken-hw-profile-ud-iq4xs.json \
+  --cost-model on \
+  -- \
+  --pack /path/to/Strata-data/packs/unsloth-ud-iq4_xs \
+  --native /path/to/Strata-data/models/unsloth-UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf \
+  --expert-cache auto \
+  --expert-profile terminal/data/expert-profile.bin \
+  --resident-budget-gib 43 \
+  --mtp /path/to/Strata-data/mtp/rt \
+  --spec 4 --spec-min-p 0.5 \
+  --max-context 32768 --kv int8 --prefill 512
+```
+
+Connect **GitHub Copilot App (Custom Provider / BYOK)**, **OpenCode**, or **Claude Code**:
+
+| Client | Settings |
+| --- | --- |
+| **GitHub Copilot App** (Custom OpenAI Provider) | **Base URL:** `http://127.0.0.1:8080/v1` · **Model ID:** `qwen3.8-flash-next-ud-iq4_xs` · **API key:** any non-empty placeholder (e.g. `local`), or pass `--api-key <key>` |
+| **Claude Code** (Anthropic Messages API) | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` · `ANTHROPIC_API_KEY=local` (or your `--api-key`) |
+| **OpenCode / OpenAI SDKs** | `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` · `model: qwen3.8-flash-next-ud-iq4_xs` |
+
+See **[FRANKENSTRATA.md](FRANKENSTRATA.md)** for full architecture, profiler, dynamic controller, boxed Linux packaging, and usage.
 
 ## Models
 

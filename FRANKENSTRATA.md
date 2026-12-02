@@ -83,7 +83,34 @@ Every ELF binary and bundled `.so` carries `RUNPATH $ORIGIN` and passes `tools/p
 env -i PATH=/usr/bin:/bin ./dist/frankenstrata-linux-x86_64/franken-strata --plan
 ```
 
-### Opt-in `serve` Integration
+### Serving as a Local OpenAI / Anthropic API (`strata franken serve`)
+
+Run `strata franken serve` (alias for `franken_launch.py --serve-http` and `franken-strata serve`) to start Strata's HTTP API server (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`) backed by mixed-vendor GPU agents. `franken_launch.py` keeps `stdout` strictly protocol-clean in pass-through `--serve` mode, auto-resolves `<pack>/tokenizer`, forwards signals cleanly, and removes temporary config files, agent containers, and `/dev/shm` segments on exit:
+
+```sh
+python3 terminal/strata.py franken serve \
+  --host 127.0.0.1 --port 8080 \
+  --model-name qwen3.8-flash-next-ud-iq4_xs \
+  --hw-profile /path/to/Strata-data/franken-hw-profile-ud-iq4xs.json \
+  --cost-model on \
+  -- \
+  --pack /path/to/Strata-data/packs/unsloth-ud-iq4_xs \
+  --native /path/to/Strata-data/models/unsloth-UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf \
+  --expert-cache auto \
+  --expert-profile terminal/data/expert-profile.bin \
+  --resident-budget-gib 43 \
+  --mtp /path/to/Strata-data/mtp/rt \
+  --spec 4 --spec-min-p 0.5 \
+  --max-context 32768 --kv int8 --prefill 512
+```
+
+Options before `--`: `--host` (default `127.0.0.1`), `--port` (default `8080`), `--model-name` (default: pack folder name), `--api-key` / `--no-api-key`, `--tokenizer`, `--log-file`, and `--config-out`.
+
+- **GitHub Copilot App (Custom OpenAI Provider):** Base URL `http://127.0.0.1:8080/v1`, Model ID `qwen3.8-flash-next-ud-iq4_xs`, API key `local` (or the `--api-key` value you passed).
+- **Claude Code:** `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` and `ANTHROPIC_API_KEY=local` (or your `--api-key`).
+- **OpenCode / OpenAI clients:** `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` and model `qwen3.8-flash-next-ud-iq4_xs`.
+
+### Opt-in `serve` Integration (Manual Config JSON)
 
 Add a `"franken"` block to a Strata run config JSON to supervise mixed-vendor agents under `terminal/serve/server.py`:
 
@@ -177,7 +204,8 @@ Key takeaways on `v0.2.22` (`0.1.69`):
 
 - **Tested:**
   - C++ Release unit tests on `v0.2.23` (`0.1.70`): `franken_ipc_test` (5/5), `franken_phase2_test` (6/6, including `test_cost_model_cold_start_spike_resilience`), `franken_phase3_test` (3/3), and `franken-profile --help` + no-`--pack` run on Zen 3 AVX-2.
-  - Python launcher unit tests: `pytest terminal/tests/terminal/test_franken_launcher.py` (4/4) and `terminal/strata.py franken --plan`.
+  - Python launcher unit tests: `pytest terminal/tests/terminal/test_franken_launcher.py` (8/8, including `serve` alias, stdout-clean `--serve` pass-through, `--serve-http` config/command assembly, and agent-only profile primary selection) and `terminal/strata.py franken --plan`.
+  - Live HTTP API smoke test via `strata franken serve` on RX 7900 XTX + Arc Pro B70 with `UD-IQ4_XS` (`32,768` context, `int8` KV): verified `GET /v1/models`, `POST /v1/chat/completions` (non-streaming `53.2 tok/s` and streaming SSE `44.3 tok/s`), and `POST /v1/responses` (`49.8 tok/s`), with B70 SYCL agent serving `4,992/4,992` rounds (`69,305` entries, `224` async promotes, `0.176 ms` avg compute) and clean `SIGTERM` teardown leaving 0 containers and 0 `/dev/shm/franken*` files.
   - Boxed Linux bundle (`tools/packaging/package_franken.py`): `tools/packaging/binary_deps.py` ELF closure on `hip/`, `sycl/`, `bin/`, `env -i` launch check (`strata 0.1.69`), and bare-host SYCL agent execution across all four `v0.2.22` mixed runs.
   - Real hardware runs on RX 7900 XTX (HIP) + Arc Pro B70 (SYCL) + Ryzen 9 5900XT (CPU) with both **`Qwen3.8-Flash-Next UD-IQ4_XS` (`v0.2.23`, 55.43 GiB, 24,576 experts, no VRAM caps)** (Solo XTX, Solo B70, Mixed XTX+B70 static & dynamic CM-on, Reverse B70+XTX static & dynamic CM-on, `franken-profile`) and **`Qwen3.8-Flash-Next Coder IQ1_M` (`v0.2.22`, 12,288 experts)** (auto + cap 5,000, forward & reverse, Phase 0 SYCL spike, CPU conformance, and mid-generation `SIGKILL` drill).
 - **Not tested:**
