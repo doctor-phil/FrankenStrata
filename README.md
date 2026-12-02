@@ -27,13 +27,34 @@
 
 ## FrankenStrata (Mixed-Vendor Multi-GPU on Linux)
 
-FrankenStrata extends Strata (`v0.2.22`, engine `0.1.69`) with process-per-vendor expert tiering over POSIX shared memory (`/dev/shm`) and non-private Linux futexes so GPUs from different vendors work together on one MoE model. Stock single-vendor Strata behavior stays unchanged unless `--franken-agent` or `franken-strata` is used.
+FrankenStrata extends Strata (`v0.2.23`, engine `0.1.70`) with process-per-vendor expert tiering over POSIX shared memory (`/dev/shm`) and non-private Linux futexes so GPUs from different vendors work together on one MoE model. Stock single-vendor Strata behavior stays unchanged unless `--franken-agent` or `franken-strata` is used.
+
+### Full-Model Benchmark: Qwen3.8-Flash-Next `UD-IQ4_XS` (55.4 GiB, 24,576 experts)
+
+<p align="center">
+  <img src="franken/docs/ud-iq4xs-benchmark.svg" width="900" alt="FrankenStrata full-model decode throughput on Qwen3.8-Flash-Next UD-IQ4_XS (Strata v0.2.23 / engine 0.1.70), sorted descending by decode tok/s">
+</p>
+
+Measured with no VRAM caps on an **AMD Ryzen 9 5900XT (64 GB DDR4)** + **AMD RX 7900 XTX 24 GB (`gfx1100`, HIP)** + **Intel Arc Pro B70 32 GB (`bmg-g31`, SYCL AOT)** running `Qwen3.8-Flash-Next UD-IQ4_XS` (`prompt_deadlock_2744.tok`, 2,743 prompt tokens, 64 generated, greedy `--temperature 0`, `--spec 4 --spec-min-p 0.5 --max-context 8192 --prefill 512`, `STRATA_PREFILL_CPU_SHARE=0`, MTP drafter):
+
+| Configuration (`v0.2.23` / engine `0.1.70`) | VRAM Slots (/ 24,576) | Decode tok/s | Prefill tok/s | Delta vs Solo | Parity |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Mixed 7900 XTX + B70** (dynamic, CM on + `franken-profile`) | **20,054 (81.6%)** | **52.59** | **223.10** | **3.42× XTX · +6.5% B70** | **64/64 exact** |
+| Solo Intel Arc Pro B70 32 GB (SYCL AOT, `auto`) | 10,777 (43.9%) | **49.40** | 140.80 | B70 solo baseline | **64/64 exact** |
+| Reverse Mixed B70 + 7900 XTX (dynamic, CM on + `franken-profile`) | 20,883 (84.9%) | **46.43** | 130.90 | +10.3% vs rev static | 8/64 prefix* |
+| Mixed 7900 XTX + B70 (static / CM off) | 20,047 (81.6%) | **46.13** | **226.44** | **3.00× XTX (+200%)** | **64/64 exact** |
+| Reverse Mixed B70 + 7900 XTX (static / CM off) | 20,877 (84.9%) | **42.10** | 143.16 | -14.8% vs B70 solo | **64/64 exact** |
+| Solo AMD RX 7900 XTX 24 GB (HIP, `auto`) | 6,472 (26.3%) | **15.38** | 192.22 | XTX solo baseline | Baseline |
+
+On a model too large for either card alone (`55.43 GiB` of experts), **Mixed 7900 XTX + B70 (dynamic, CM on)** places 81.6% of experts in combined GPU VRAM, triples decode speed over Solo 7900 XTX (`15.38 -> 52.59 tok/s`), beats Solo Arc Pro B70 on both decode (**+6.5%**) and prefill (**+58.5%**, `223.10` vs `140.80 tok/s`), and matches solo **64/64** tokens identically. *(*In Reverse dynamic mode, gating mixes HIP and CPU layers and picks `"optimization"` over `"new"` at token 8; Reverse static matches 64/64 exact.)*
+
+### Coder `IQ1_M` Benchmark (`v0.2.22` / engine `0.1.69`, 12,288 experts)
 
 <p align="center">
   <img src="franken/docs/decode-benchmark.svg" width="900" alt="FrankenStrata decode throughput on Qwen3.8-Flash-Next Coder IQ1_M (Strata v0.2.22 / engine 0.1.69), sorted descending by decode tok/s">
 </p>
 
-Measured on an **AMD Ryzen 9 5900XT (64 GB DDR4)** + **AMD RX 7900 XTX 24 GB (`gfx1100`, HIP)** + **Intel Arc Pro B70 32 GB (`bmg-g31`, SYCL AOT)** running `Qwen3.8-Flash-Next Coder IQ1_M` (`prompt_deadlock_2744.tok`, 2,743 tokens, greedy, `--spec 4 --spec-min-p 0.5 --max-context 8192 --prefill 512`, 64 generated tokens):
+Measured on the same rig running `Qwen3.8-Flash-Next Coder IQ1_M` (`prompt_deadlock_2744.tok`, 2,743 tokens, greedy, `--spec 4 --spec-min-p 0.5 --max-context 8192 --prefill 512`, 64 generated tokens):
 
 | Configuration (`v0.2.22` / engine `0.1.69`) | Decode tok/s | Prefill tok/s | Delta vs Solo Baseline | Salvages |
 | --- | ---: | ---: | ---: | ---: |

@@ -17,8 +17,8 @@ Built and verified on a Linux rig combining an **AMD Radeon RX 7900 XTX (24 GB, 
 
 `franken-profile` measures your rig once and writes `franken-hw-profile.json`:
 
-- **Host CPU/RAM:** Benchmarks `strata_kernels_cpu` across a cold-DRAM working set larger than L3 cache (`>= 128 MiB`, 70+ distinct expert blobs) for batch sizes `1, 2, 4, 8`.
-- **Foreign agents:** Connects to each agent over `/dev/shm`, times a 64-blob fill for H2D transfer bandwidth (`pcie_h2d_gbps`), and measures batch sizes `1, 2, 4, 8, 16` to fit `T_agent(n) = a_ipc + b * n`.
+- **Host CPU/RAM:** Benchmarks `strata_kernels_cpu` across a cold-DRAM working set larger than L3 cache (`>= 128 MiB`, 65+ distinct expert blobs) for batch sizes `1, 2, 4, 8`. When `--pack` is omitted, falls back to AVX-2-safe synthetic native IQ blobs (`cpu::act_quant_any()` + ggml-cpu) so non-AVX-512 CPUs run cleanly.
+- **Foreign agents:** Connects to each agent over `/dev/shm`, warms kernels during `OPEN`, times 16 RAM-warm `DEMOTE`+`PROMOTE` round-trips for PCIe H2D transfer bandwidth (`pcie_h2d_gbps`, avoiding cold SSD bias), and measures batch sizes `1, 2, 4, 8, 16` to fit `T_agent(n) = a_ipc + b * n`.
 - **Tier plan (`recommend_tier_plan`):** Picks the fastest primary GPU, ranks agent tiers, computes slot budgets and minimum-entry thresholds, and prints recommended CLI flags.
 
 ```sh
@@ -33,7 +33,7 @@ Built and verified on a Linux rig combining an **AMD Radeon RX 7900 XTX (24 GB, 
 
 Active whenever `--franken-agent` is set:
 
-- **Fast path (per layer, `--franken-cost-model on|off`):** Continuously fits per-agent `T_agent(n)` and `T_cpu(n)` by exponentially weighted least squares keyed on distinct experts (seeded from `--franken-profile` when supplied). If routing a small miss count to an agent would increase `max(T_primary, T_agent, T_cpu)` relative to absorbing it on CPU, those entries stay on CPU for that layer.
+- **Fast path (per layer, `--franken-cost-model on|off`):** Continuously fits per-agent `T_agent(n)` and `T_cpu(n)` by exponentially weighted least squares keyed on distinct experts (seeded from `--franken-profile` when supplied). Both GPU agents warm every resident `(gu_type, d_type)` layer format across 1..3 rows during `OPEN` before posting `OPEN_ACK`, and `LinearLatencyModel::observe()` rejects unseeded warmup spikes and Huber-clamps transient `>3×` outliers (`<3` consecutive) so a one-time stall cannot poison `a_ipc`. If routing a small miss count to an agent would increase `max(T_primary, T_agent, T_cpu)` relative to absorbing it on CPU, those entries stay on CPU for that layer; gated agents are probed once every 16 gated rounds to recover quickly.
 - **Slow path (every `--adapt-every` rounds, `--franken-adapt-swaps N`):**
   - Deduplicates immediately with `DEMOTE` whenever the primary adopts an expert held by an agent.
   - Cascades primary-evicted experts into Tier 1..N agents when they beat the agent's coldest resident experts.
@@ -103,13 +103,42 @@ Add a `"franken"` block to a Strata run config JSON to supervise mixed-vendor ag
 
 ## Measured Results
 
-Measured on one rig: **AMD Ryzen 9 5900XT (16C/32T, 64 GB DDR4-3200)**, **AMD RX 7900 XTX 24 GB (`gfx1100`, PCIe Gen4 x8)**, and **Intel Arc Pro B70 32 GB (`bmg-g31`, PCIe Gen3 x8)** on Ubuntu 26.04. Model: **Qwen3.8-Flash-Next Coder IQ1_M** (`48` layers, `256` experts/layer = `12,288` total experts, `k = 10`, `H = 2560`, MTP drafter). Protocol: greedy, `--spec 4 --spec-min-p 0.5 --max-context 8192 --prefill 512`, `engine/sycl/tools/data/prompt_deadlock_2744.tok` (2,743 tokens), 64 generated tokens, built on **Strata `v0.2.22` (engine `0.1.69`)** (`build-hip-franken` + `build-sycl-franken` / boxed bare-host `franken-agent-sycl`).
+Measured on one rig: **AMD Ryzen 9 5900XT (16C/32T, 64 GB DDR4-3200)**, **AMD RX 7900 XTX 24 GB (`gfx1100`, PCIe Gen4 x8)**, and **Intel Arc Pro B70 32 GB (`bmg-g31`, PCIe Gen3 x8)** on Ubuntu 26.04. Common protocol: greedy (`--temperature 0`), `--spec 4 --spec-min-p 0.5 --max-context 8192 --prefill 512`, `engine/sycl/tools/data/prompt_deadlock_2744.tok` (2,743 prompt tokens), 64 generated tokens, MTP drafter.
+
+### Full-Model `Qwen3.8-Flash-Next UD-IQ4_XS` on Strata `v0.2.23` / Engine `0.1.70` (55.43 GiB, 24,576 experts, no VRAM caps)
+
+Model: **Unsloth `UD-IQ4_XS`** (`48` layers, `512` experts/layer = `24,576` routed experts, `55.43 GiB` total expert weights, `k = 10`, `H = 2560`, `terminal/data/expert-profile.bin`, `STRATA_PREFILL_CPU_SHARE=0`). Neither card can hold the model alone (`6,472` slots on 7900 XTX; `10,777` slots on Arc Pro B70), while both together hold **81.6%–84.9%** of experts in GPU VRAM.
+
+<p align="center">
+  <img src="franken/docs/ud-iq4xs-benchmark.svg" width="900" alt="FrankenStrata full-model decode throughput on Qwen3.8-Flash-Next UD-IQ4_XS (Strata v0.2.23 / engine 0.1.70), sorted descending by decode tok/s">
+</p>
+
+| Configuration (`v0.2.23` / engine `0.1.70`) | Tier-0 + Tier-1 VRAM Slots (/ 24,576) | Decode tok/s | Prefill tok/s | CPU Exp/Layer (dist / routed) | Agent Stats (`fit`, gated, promotes, salvages) | Token parity vs solo |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| **Mixed 7900 XTX + B70 (dynamic, CM on + `franken-profile`)** | `6,472 + 13,582` (**81.6%**) | **52.59 (3.42× XTX)** | **223.10** | **0.97 / 1.24** | `0.067+0.013·n ms`, `11` gated (0.8%), `16/16` async prom, `2` salv | **64/64 exact** |
+| Solo Intel Arc Pro B70 32 GB (SYCL AOT, `auto`) | `10,777` (43.9%) | **49.40** | 140.80 | 2.58 / 3.19 | — | **64/64 exact** |
+| Reverse Mixed B70 + 7900 XTX (dynamic, CM on + `franken-profile`) | `10,777 + 10,106` (**84.9%**) | **46.43 (+10.3% vs rev static)** | 130.90 | 2.20 / 2.77 | `0.397+0.010·n ms`, `802` gated (tiny 1–2 ent), `6/6` async prom, **0** salv | 8/64 prefix* |
+| Mixed 7900 XTX + B70 (static / CM off) | `6,465 + 13,582` (**81.6%**) | **46.13 (3.00× XTX)** | **226.44** | **0.95 / 1.21** | `0.069+0.013·n ms`, `0` gated, `1,298/1,299` rds, `1` salv | **64/64 exact** |
+| Reverse Mixed B70 + 7900 XTX (static / CM off) | `10,777 + 10,100` (**84.9%**) | **42.10 (-14.8% vs B70)** | 143.16 | **0.64 / 0.80** | `0.214+0.027·n ms`, `0` gated, `1,053/1,056` rds, `3` salv | **64/64 exact** |
+| Solo AMD RX 7900 XTX 24 GB (HIP `gfx1100`, `auto`) | `6,472` (26.3%) | **15.38** | 192.22 | 6.27 / 7.85 | — | XTX solo baseline |
+
+*\*In Reverse dynamic mode, gating mixes HIP and CPU layers on the same token, shifting a near-tied top-2 logit at token 8 (`"optimization"` vs `"new"`, coherent English). Reverse static (all B70 misses on HIP) matches Solo XTX and Solo B70 **64/64** identically.*
+
+Key takeaways on full-model `UD-IQ4_XS` (`v0.2.23` / `0.1.70`):
+
+- **Fastest overall configuration:** **Mixed 7900 XTX + B70 (dynamic, CM on + `franken-profile`)** reaches **52.59 tok/s** decode (**3.42×** Solo 7900 XTX, **+14.0%** over Static Mixed, and **+6.5%** over Solo Arc Pro B70) while retaining **223.10 tok/s** prefill (**+58.5%** faster than Solo B70's `140.80 tok/s`) and **64/64 exact token parity**.
+- **Eliminates host GTT pressure:** Solo 7900 XTX holds `6,472` experts in VRAM and pins a `41.29 GiB` RAM complement (> the host's `30.35 GiB` AMDGPU GTT limit), leaving `6.27` distinct CPU misses/layer plus PCIe reads (`15.38 tok/s`). Adding B70 (`13,582` slots, `30.63 GiB` VRAM) cuts CPU misses by 85% (`0.97` distinct/layer) and drops PCIe misses to `0.00/layer`.
+- **Impact of `OPEN` warmup, outlier-resistant cost model, and RAM-warm H2D profiling:** Before these fixes, cold round-0 kernel loads poisoned `a_ipc` to `2.027 ms` and locked out `1,290/1,311` rounds (98.4%), while cold NTFS SSD reads during profiling inflated `C_move` to `6.08 ms` (`0.40 GB/s`) and rejected all `380` promotion candidates (`29.83 tok/s`). With per-format warmup (`12.0 ms` on B70, `97.4 ms` on XTX), outlier clamping, and RAM-warm `DEMOTE`+`PROMOTE` probing (`3.68 GB/s` / `0.658 ms` B70; `5.55 GB/s` / `0.436 ms` XTX), dynamic CM-on jumped **+76.3%** (`29.83 -> 52.59 tok/s`) with `16/16` async copy-engine promotes and only `11` tiny 1-entry rounds gated.
+
+### `Qwen3.8-Flash-Next Coder IQ1_M` on Strata `v0.2.22` / Engine `0.1.69` (12,288 experts)
+
+Model: **Qwen3.8-Flash-Next Coder IQ1_M** (`48` layers, `256` experts/layer = `12,288` total experts, `k = 10`, `H = 2560`, MTP drafter), built on **Strata `v0.2.22` (engine `0.1.69`)** (`build-hip-franken` + `build-sycl-franken` / boxed bare-host `franken-agent-sycl`).
 
 <p align="center">
   <img src="franken/docs/decode-benchmark.svg" width="900" alt="FrankenStrata decode throughput on Qwen3.8-Flash-Next Coder IQ1_M (Strata v0.2.22 / engine 0.1.69), sorted descending by decode tok/s">
 </p>
 
-### End-to-End Decode & Parity on Strata `v0.2.22` / Engine `0.1.69` (`prompt_deadlock_2744.tok`, 64 generated tokens)
+#### End-to-End Decode & Parity (`Coder IQ1_M`, `prompt_deadlock_2744.tok`, 64 generated tokens)
 
 | Configuration (`v0.2.22` / engine `0.1.69`) | Decode tok/s | Prefill tok/s | Salvages | Agent `launch / wait / copy` (ms/rd) | Token parity vs solo |
 | --- | ---: | ---: | ---: | --- | --- |
@@ -132,11 +161,11 @@ Key takeaways on `v0.2.22` (`0.1.69`):
 - **Full VRAM (`auto`):** Because `Coder IQ1_M` fits 100% inside the 32 GB B70 (`12,288/12,288` slots), Solo B70 reaches `77.03 tok/s` decode (`702.46 tok/s` prefill). Pairing the 24 GB 7900 XTX (`9,121/12,288` slots) with the B70 agent brings decode from `74.60 -> 76.57 tok/s` (+2.6%) while keeping the 7900 XTX's `939–965 tok/s` prefill (+34% faster prefill than Solo B70).
 - **Under VRAM pressure (models larger than any single GPU, simulated via 5,000-slot primary cap + 3,000-slot B70 tier):** 3-tier dynamic swapping with async copy-engine `PROMOTE` and move-cost gating beats both Solo 7900 XTX (`65.94 -> 72.20 tok/s`, **+9.5%**) and static placement (`70.86 -> 72.20 tok/s`) with **0 salvages** and **64/64 exact token parity**.
 
-### Hardware Profiler (`franken-profile`, `v0.2.22`)
+### Hardware Profiler (`franken-profile`, `v0.2.23` on `UD-IQ4_XS`)
 
-- **Host CPU (145.3 MiB cold-DRAM working set, 70 distinct blobs):** `T_cpu(n) = 0.054 + 0.047 * n ms` (`n=1: 0.10 ms`, `n=2: 0.15 ms`, `n=4: 0.24 ms`, `n=8: 0.43 ms`).
-- **Arc Pro B70 (boxed bare-host `franken-agent-sycl` over `/dev/shm`, `q8_1=1`, `compact=1`):** `T_b70(n) = 0.029 + 0.010 * n ms` (USM staging coherency: **PASS**; async refill queue: **Level Zero copy engine**).
-- **RX 7900 XTX (`franken-agent-hip` over `/dev/shm`, `q8_1=1`, `compact=1`, Phase 3 smoke test):** `T_hip(n) = 0.086 + 0.006 * n ms` (`100/100` rounds, `620` entries, pinned coherency: **PASS**).
+- **Host CPU (144.4 MiB cold-DRAM working set, 65 distinct `UD-IQ4_XS` blobs):** `T_cpu(n) = 0.036 + 0.047 * n ms` (`n=1: 0.09 ms`, `n=2: 0.13 ms`, `n=4: 0.22 ms`, `n=8: 0.42 ms`).
+- **Arc Pro B70 (`franken-agent-sycl` over `/dev/shm`, `q8_1=1`, `compact=1`, `13,582` slots):** `T_b70(n) = 0.026 + 0.011 * n ms`, RAM-warm H2D **`3.68 GB/s`** (`C_move = 0.658 ms`, Level Zero copy engine, USM staging coherency: **PASS**).
+- **RX 7900 XTX (`franken-agent-hip` over `/dev/shm`, `q8_1=1`, `compact=1`, `10,102` slots):** `T_hip(n) = 0.088 + 0.001 * n ms`, RAM-warm H2D **`5.55 GB/s`** (`C_move = 0.436 ms`, pinned staging coherency: **PASS**).
 
 ### Phase 0–3 Conformance, Kill Drill & Accuracy Verification
 
@@ -147,10 +176,10 @@ Key takeaways on `v0.2.22` (`0.1.69`):
 ## What Was Tested vs Not Tested
 
 - **Tested:**
-  - C++ Release unit tests on `v0.2.22` (`0.1.69`): `franken_ipc_test` (5/5), `franken_phase2_test` (5/5), `franken_phase3_test` (3/3).
+  - C++ Release unit tests on `v0.2.23` (`0.1.70`): `franken_ipc_test` (5/5), `franken_phase2_test` (6/6, including `test_cost_model_cold_start_spike_resilience`), `franken_phase3_test` (3/3), and `franken-profile --help` + no-`--pack` run on Zen 3 AVX-2.
   - Python launcher unit tests: `pytest terminal/tests/terminal/test_franken_launcher.py` (4/4) and `terminal/strata.py franken --plan`.
   - Boxed Linux bundle (`tools/packaging/package_franken.py`): `tools/packaging/binary_deps.py` ELF closure on `hip/`, `sycl/`, `bin/`, `env -i` launch check (`strata 0.1.69`), and bare-host SYCL agent execution across all four `v0.2.22` mixed runs.
-  - Real hardware runs on RX 7900 XTX (HIP) + Arc Pro B70 (SYCL) + Ryzen 9 5900XT (CPU) with `Qwen3.8-Flash-Next Coder IQ1_M`: Solo B70, Solo 7900 XTX (auto + cap 5,000), Mixed 7900 XTX + B70 (auto static, auto CM-on, cap 5,000+3,000 static, cap 5,000+3,000 3-tier dynamic), `franken-profile`, Phase 0 SYCL spike, CPU conformance, `franken-agent-hip` smoke test, and mid-generation `SIGKILL` drill.
+  - Real hardware runs on RX 7900 XTX (HIP) + Arc Pro B70 (SYCL) + Ryzen 9 5900XT (CPU) with both **`Qwen3.8-Flash-Next UD-IQ4_XS` (`v0.2.23`, 55.43 GiB, 24,576 experts, no VRAM caps)** (Solo XTX, Solo B70, Mixed XTX+B70 static & dynamic CM-on, Reverse B70+XTX static & dynamic CM-on, `franken-profile`) and **`Qwen3.8-Flash-Next Coder IQ1_M` (`v0.2.22`, 12,288 experts)** (auto + cap 5,000, forward & reverse, Phase 0 SYCL spike, CPU conformance, and mid-generation `SIGKILL` drill).
 - **Not tested:**
   - `franken-agent-cuda` on NVIDIA hardware (compiles under `STRATA_ENABLE_CUDA`; this rig has no NVIDIA GPU).
   - Canonical `s2` packs and `Qwen3.6-35B-A3B` end-to-end mixed-GPU runs.

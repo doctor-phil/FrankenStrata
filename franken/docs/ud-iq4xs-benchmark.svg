@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 426" width="920" height="426" role="img" aria-labelledby="title desc">
+  <title id="title">FrankenStrata Full-Model Decode Throughput — Qwen3.8-Flash-Next UD-IQ4_XS (Strata v0.2.23 / engine 0.1.70)</title>
+  <desc id="desc">Horizontal bar chart sorted strictly descending by decode tokens per second on full 55.4 GiB Qwen3.8-Flash-Next UD-IQ4_XS (24,576 experts, no VRAM caps) across AMD RX 7900 XTX 24 GB (HIP) and Intel Arc Pro B70 32 GB (SYCL AOT).</desc>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --border: #d0d7de;
+      --title: #1f2328;
+      --muted: #59636e;
+      --grid: #eaeef2;
+      --axis: #8c959f;
+      --label: #1f2328;
+      --sublabel: #59636e;
+      --val: #1f2328;
+      --delta: #0a7d56;
+      --delta-neg: #cf222e;
+      --bar-mixed: #0e9f6e;
+      --bar-rev: #0d9488;
+      --bar-b70: #2563eb;
+      --bar-xtx: #d97706;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --border: #30363d;
+        --title: #e6edf3;
+        --muted: #8b949e;
+        --grid: #21262d;
+        --axis: #484f58;
+        --label: #e6edf3;
+        --sublabel: #8b949e;
+        --val: #f0f6fc;
+        --delta: #34d399;
+        --delta-neg: #f85149;
+        --bar-mixed: #10b981;
+        --bar-rev: #14b8a6;
+        --bar-b70: #3b82f6;
+        --bar-xtx: #f59e0b;
+      }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .bg { fill: var(--bg); stroke: var(--border); stroke-width: 1; }
+    .title { font-size: 17px; font-weight: 700; fill: var(--title); }
+    .subtitle { font-size: 12px; fill: var(--muted); }
+    .legend { font-size: 11.5px; fill: var(--label); }
+    .label { font-size: 12.5px; font-weight: 600; fill: var(--label); }
+    .sublabel { font-size: 11px; fill: var(--sublabel); }
+    .val { font-size: 12.5px; font-weight: 700; fill: var(--val); }
+    .delta { font-size: 11px; font-weight: 600; fill: var(--delta); }
+    .delta-neg { font-size: 11px; font-weight: 600; fill: var(--delta-neg); }
+    .tick { font-size: 11px; fill: var(--muted); }
+    .grid { stroke: var(--grid); stroke-width: 1; }
+    .axis { stroke: var(--axis); stroke-width: 1; }
+    .footer { font-size: 11px; fill: var(--muted); }
+  </style>
+
+  <!-- Card background -->
+  <rect x="0.5" y="0.5" width="919" height="425" rx="10" class="bg"/>
+
+  <!-- Header -->
+  <text x="24" y="34" class="title">FrankenStrata Full-Model Decode — Qwen3.8-Flash-Next UD-IQ4_XS (55.4 GiB)</text>
+  <text x="24" y="54" class="subtitle">Strata v0.2.23 (engine 0.1.70) · 24,576 experts, no VRAM caps · Sorted descending by decode tok/s</text>
+
+  <!-- Legend -->
+  <rect x="24" y="68" width="12" height="12" rx="3" fill="var(--bar-mixed)"/>
+  <text x="41" y="78" class="legend">Mixed XTX + B70 (SYCL agent)</text>
+  <rect x="224" y="68" width="12" height="12" rx="3" fill="var(--bar-rev)"/>
+  <text x="241" y="78" class="legend">Reverse B70 + XTX (HIP agent)</text>
+  <rect x="434" y="68" width="12" height="12" rx="3" fill="var(--bar-b70)"/>
+  <text x="451" y="78" class="legend">Solo Arc Pro B70 32 GB</text>
+  <rect x="606" y="68" width="12" height="12" rx="3" fill="var(--bar-xtx)"/>
+  <text x="623" y="78" class="legend">Solo RX 7900 XTX 24 GB</text>
+
+  <!-- Plot area: x0=326, width=390 (scale: 0..60 tok/s -> 6.5 px per tok/s), y=98..354 -->
+  <line x1="326" y1="98" x2="326" y2="354" class="axis"/>
+  <line x1="423.5" y1="98" x2="423.5" y2="354" class="grid"/>
+  <line x1="521" y1="98" x2="521" y2="354" class="grid"/>
+  <line x1="618.5" y1="98" x2="618.5" y2="354" class="grid"/>
+  <line x1="716" y1="98" x2="716" y2="354" class="grid"/>
+
+  <!-- X-axis tick labels -->
+  <text x="326" y="372" text-anchor="middle" class="tick">0</text>
+  <text x="423.5" y="372" text-anchor="middle" class="tick">15</text>
+  <text x="521" y="372" text-anchor="middle" class="tick">30</text>
+  <text x="618.5" y="372" text-anchor="middle" class="tick">45</text>
+  <text x="716" y="372" text-anchor="middle" class="tick">60 tok/s</text>
+
+  <!-- Bar 1: Mixed XTX + B70 dynamic, CM on — 52.59 tok/s (w = 341.8) -->
+  <text x="314" y="118" text-anchor="end" class="label">Mixed 7900 XTX + B70 (dynamic, CM on)</text>
+  <text x="314" y="132" text-anchor="end" class="sublabel">6,472 + 13,582 slots (81.6% VRAM) · pf 223 tok/s</text>
+  <rect x="326" y="106" width="341.8" height="24" rx="4" fill="var(--bar-mixed)"/>
+  <text x="675.8" y="122.5" class="val">52.59 tok/s</text>
+  <text x="752" y="122.5" class="delta">3.42× XTX · +6.5% B70</text>
+
+  <!-- Bar 2: Solo B70 auto — 49.40 tok/s (w = 321.1) -->
+  <text x="314" y="160" text-anchor="end" class="label">Solo Arc Pro B70 32 GB (auto)</text>
+  <text x="314" y="174" text-anchor="end" class="sublabel">SYCL AOT · 10,777/24,576 (43.9%) · pf 141 tok/s</text>
+  <rect x="326" y="148" width="321.1" height="24" rx="4" fill="var(--bar-b70)"/>
+  <text x="655.1" y="164.5" class="val">49.40 tok/s</text>
+  <text x="731" y="164.5" class="sublabel">B70 solo baseline</text>
+
+  <!-- Bar 3: Reverse B70 + XTX dynamic, CM on — 46.43 tok/s (w = 301.8) -->
+  <text x="314" y="202" text-anchor="end" class="label">Reverse B70 + 7900 XTX (dynamic, CM on)</text>
+  <text x="314" y="216" text-anchor="end" class="sublabel">10,777 + 10,106 (84.9% VRAM) · pf 131 tok/s</text>
+  <rect x="326" y="190" width="301.8" height="24" rx="4" fill="var(--bar-rev)"/>
+  <text x="635.8" y="206.5" class="val">46.43 tok/s</text>
+  <text x="712" y="206.5" class="delta">+10.3% vs rev static</text>
+
+  <!-- Bar 4: Mixed XTX + B70 static, CM off — 46.13 tok/s (w = 299.8) -->
+  <text x="314" y="244" text-anchor="end" class="label">Mixed 7900 XTX + B70 (static, CM off)</text>
+  <text x="314" y="258" text-anchor="end" class="sublabel">6,465 + 13,582 slots (81.6% VRAM) · pf 226 tok/s</text>
+  <rect x="326" y="232" width="299.8" height="24" rx="4" fill="var(--bar-mixed)"/>
+  <text x="633.8" y="248.5" class="val">46.13 tok/s</text>
+  <text x="710" y="248.5" class="delta">3.00× XTX (+200%)</text>
+
+  <!-- Bar 5: Reverse B70 + XTX static, CM off — 42.10 tok/s (w = 273.7) -->
+  <text x="314" y="286" text-anchor="end" class="label">Reverse B70 + 7900 XTX (static, CM off)</text>
+  <text x="314" y="300" text-anchor="end" class="sublabel">10,777 + 10,100 (84.9% VRAM) · pf 143 tok/s</text>
+  <rect x="326" y="274" width="273.7" height="24" rx="4" fill="var(--bar-rev)"/>
+  <text x="607.7" y="290.5" class="val">42.10 tok/s</text>
+  <text x="684" y="290.5" class="delta-neg">-14.8% vs B70 solo</text>
+
+  <!-- Bar 6: Solo 7900 XTX auto — 15.38 tok/s (w = 100.0) -->
+  <text x="314" y="328" text-anchor="end" class="label">Solo RX 7900 XTX 24 GB (auto)</text>
+  <text x="314" y="342" text-anchor="end" class="sublabel">HIP gfx1100 · 6,472/24,576 (26.3%) · pf 192 tok/s</text>
+  <rect x="326" y="316" width="100.0" height="24" rx="4" fill="var(--bar-xtx)"/>
+  <text x="434.0" y="332.5" class="val">15.38 tok/s</text>
+  <text x="510" y="332.5" class="sublabel">XTX solo baseline</text>
+
+  <!-- Footer -->
+  <text x="24" y="398" class="footer">Protocol: greedy (--temperature 0), --spec 4 --spec-min-p 0.5 --max-context 8192 --prefill 512, STRATA_PREFILL_CPU_SHARE=0, prompt_deadlock_2744.tok (2,743 tokens), 64 generated.</text>
+  <text x="24" y="413" class="footer">64/64 exact token parity verified across Solo XTX, Solo B70, Mixed XTX+B70 (static &amp; dynamic), and Reverse static. Ryzen 9 5900XT (64 GB DDR4), 7900 XTX 24 GB, Arc Pro B70 32 GB.</text>
+</svg>
