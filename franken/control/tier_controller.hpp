@@ -30,18 +30,23 @@ namespace control {
 // ---------------------------------------------------------------------------
 
 struct LinearLatencyModel {
+    static constexpr int64_t kWarmupSamples = 6;
+    static constexpr int32_t kSustainedOutlierCount = 3;
+
     bool seeded = false;
     double a = 0.0;       // fixed overhead (ms), e.g. IPC doorbell
     double b = 0.0;       // marginal latency per expert (ms)
     double A[2][2] = {};  // normal equations for [1, n]
     double B[2] = {};
     int64_t samples = 0;
+    int32_t consecutive_outliers = 0;
+    std::vector<std::pair<int32_t, double>> init_buf;
 
     void seed(double prior_a_ms, double prior_b_ms, double weight = 4.0);
     void observe(int32_t n_experts, double elapsed_ms);
     void solve();
 
-    bool ready() const { return seeded || samples >= 6; }
+    bool ready() const { return seeded || samples >= kWarmupSamples; }
     double predict(int32_t n_experts) const {
         if (n_experts <= 0) return 0.0;
         return std::max(0.0, a + b * double(n_experts));
@@ -163,7 +168,7 @@ private:
     std::vector<double> seeded_c_move_ms_;
     double primary_ms_ = 0.0;
     int64_t primary_samples_ = 0;
-    uint32_t explore_counter_ = 0;
+    std::vector<uint32_t> gated_streak_;
 
     uint64_t gated_rounds_ = 0;
     uint64_t gated_entries_ = 0;

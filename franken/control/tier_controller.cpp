@@ -15,6 +15,8 @@ void LinearLatencyModel::seed(double prior_a_ms, double prior_b_ms, double weigh
     b = std::max(0.0, prior_b_ms);
     A[0][0] = A[0][1] = A[1][0] = A[1][1] = 0.0;
     B[0] = B[1] = 0.0;
+    consecutive_outliers = 0;
+    init_buf.clear();
     // Seed normal equations across synthetic points n = 1, 2, 4, 8 with small prior weight
     // so online measurements smoothly refine the initial hardware profile.
     const double ns[4] = {1.0, 2.0, 4.0, 8.0};
@@ -32,16 +34,96 @@ void LinearLatencyModel::seed(double prior_a_ms, double prior_b_ms, double weigh
 
 void LinearLatencyModel::observe(int32_t n_experts, double elapsed_ms) {
     if (n_experts <= 0 || !std::isfinite(elapsed_ms) || elapsed_ms < 0.0) return;
-    constexpr double kLambda = 0.99;
+
+    // Unseeded cold-start window: collect the first kWarmupSamples observations and discard
+    // severe upward spikes (e.g. a 20 ms cold kernel-load round among 0.1 ms steady rounds)
+    // before fitting the initial linear model.
+    if (!seeded && samples < kWarmupSamples) {
+        init_buf.emplace_back(n_experts, elapsed_ms);
+        ++samples;
+        if (samples < kWarmupSamples) return;
+
+        std::vector<double> vals;
+        std::vector<double> rates;
+        vals.reserve(init_buf.size());
+        rates.reserve(init_buf.size());
+        for (const auto& [n, t] : init_buf) {
+            vals.push_back(t);
+            rates.push_back(t / double(n));
+        }
+        std::sort(vals.begin(), vals.end());
+        std::sort(rates.begin(), rates.end());
+        const double med_ms = vals[vals.size() / 2];
+        const double med_rate = rates[rates.size() / 2];
+        const double cap_ms = 3.0 * std::max(0.05, med_ms);
+        const double cap_rate = 3.0 * std::max(0.02, med_rate);
+
+        A[0][0] = A[0][1] = A[1][0] = A[1][1] = 0.0;
+        B[0] = B[1] = 0.0;
+        int kept = 0;
+        for (const auto& [n, t] : init_buf) {
+            if (t > cap_ms && (t / double(n)) > cap_rate) continue;
+            const double x = double(n);
+            A[0][0] += 1.0;
+            A[0][1] += x;
+            A[1][0] += x;
+            A[1][1] += x * x;
+            B[0] += t;
+            B[1] += x * t;
+            ++kept;
+        }
+        if (kept == 0) {
+            // Fallback if every point somehow exceeded the threshold: keep all.
+            for (const auto& [n, t] : init_buf) {
+                const double x = double(n);
+                A[0][0] += 1.0;
+                A[0][1] += x;
+                A[1][0] += x;
+                A[1][1] += x * x;
+                B[0] += t;
+                B[1] += x * t;
+            }
+        }
+        init_buf.clear();
+        solve();
+        return;
+    }
+
+    // Outlier-resistant online update once ready (seeded or post-warmup):
+    //   - Transient spikes (>3x predicted, <3 consecutive) are Huber-clamped and downweighted
+    //     so a single cold-load or OS jitter stall cannot poison `a` and lock out dispatch.
+    //   - Sustained slowdowns (>=3 consecutive) adapt at full weight so genuine throttling is tracked.
+    //   - Substantially faster observations (<0.5x predicted) use faster forgetting so a gated-off
+    //     agent recovers quickly during periodic exploration probes.
+    const double pred = std::max(0.05, predict(n_experts));
+    double y_eff = elapsed_ms;
+    double w = 1.0;
+    double lambda = 0.99;
+
+    if (elapsed_ms > 3.0 * pred) {
+        ++consecutive_outliers;
+        if (consecutive_outliers < kSustainedOutlierCount) {
+            y_eff = 2.5 * pred;
+            w = 0.25;
+        } else {
+            lambda = 0.90;
+        }
+    } else {
+        consecutive_outliers = 0;
+        if (elapsed_ms < 0.5 * pred) {
+            lambda = 0.88;
+        }
+    }
+
     const double x = double(n_experts);
-    A[0][0] = kLambda * A[0][0] + 1.0;
-    A[0][1] = kLambda * A[0][1] + x;
-    A[1][0] = kLambda * A[1][0] + x;
-    A[1][1] = kLambda * A[1][1] + x * x;
-    B[0] = kLambda * B[0] + elapsed_ms;
-    B[1] = kLambda * B[1] + x * elapsed_ms;
+    A[0][0] = lambda * A[0][0] + w;
+    A[0][1] = lambda * A[0][1] + w * x;
+    A[1][0] = lambda * A[1][0] + w * x;
+    A[1][1] = lambda * A[1][1] + w * x * x;
+    B[0] = lambda * B[0] + w * y_eff;
+    B[1] = lambda * B[1] + w * x * y_eff;
     ++samples;
-    if ((samples & 7) == 0 || samples <= 8) solve();
+    if ((samples & 7) == 0 || samples <= 12 || lambda < 0.99) solve();
 }
 
 void LinearLatencyModel::solve() {
@@ -304,7 +386,7 @@ void TierController::init(int32_t n_layers,
     }
     primary_ms_ = 0.0;
     primary_samples_ = 0;
-    explore_counter_ = 0;
+    gated_streak_.assign(agents.size(), 0u);
     gated_rounds_ = 0;
     gated_entries_ = 0;
     adapt_rounds_ = 0;
@@ -359,9 +441,6 @@ bool TierController::should_dispatch_agent(size_t agent_idx,
     const LinearLatencyModel& am = agent_models_[agent_idx];
     if (!am.ready() || !cpu_model_.ready()) return true;
 
-    // Periodic exploration so online fits keep observing agent latency even if usually gated.
-    if ((++explore_counter_ & 63u) == 0) return true;
-
     const double t_agent = am.predict(n_agent_distinct);
     const double t_cpu_with = cpu_model_.predict(n_cpu_distinct);
     const double t_cpu_without = cpu_model_.predict(n_cpu_distinct + n_agent_distinct);
@@ -370,6 +449,15 @@ bool TierController::should_dispatch_agent(size_t agent_idx,
     const double makespan_without = std::max(primary_ms_, t_cpu_without);
 
     if (makespan_with <= makespan_without) {
+        gated_streak_[agent_idx] = 0;
+        return true;
+    }
+
+    // Periodic exploration: every 16 gated rounds on this agent, dispatch one probe round
+    // so a temporarily stalled agent can observe its recovered latency and re-enter service.
+    constexpr uint32_t kExploreEveryGated = 16u;
+    if (++gated_streak_[agent_idx] >= kExploreEveryGated) {
+        gated_streak_[agent_idx] = 0;
         return true;
     }
     ++gated_rounds_;

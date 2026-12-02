@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,9 +20,13 @@ from franken.launcher.franken_launch import (
     DiscoveredGpu,
     LaunchPlan,
     build_agent_command,
+    build_arg_parser,
     build_primary_franken_args,
+    build_serve_http_command,
+    build_serve_http_config,
     cleanup_shm_paths,
     discover_gpus,
+    normalize_cli_argv,
     select_tier_plan,
 )
 
@@ -169,3 +174,134 @@ def test_agent_supervisor_teardown_and_shm_cleanup(tmp_path: Path) -> None:
     removed = cleanup_shm_paths([shm_name], shm_dir=fake_shm_dir)
     assert removed == [shm_file]
     assert not shm_file.exists()
+
+
+def test_agent_only_profile_preserves_primary_gpu(tmp_path: Path) -> None:
+    xtx = DiscoveredGpu("hip", 0, "RX 7900 XTX", 24 << 30, "amdgpu", "0x744c", "card1", True)
+    b70 = DiscoveredGpu("sycl", 0, "Arc Pro B70", 32 << 30, "xe", "0xe223", "card2", True)
+
+    # Real franken-profile output leaves primary:0 at 0.0 ms and only times agents.
+    prof = tmp_path / "franken-hw-profile-ud-iq4xs.json"
+    prof.write_text(json.dumps({
+        "schema_version": 1,
+        "gpus": [
+            {"id": "primary:0", "vendor": "HIP", "a_ipc_ms": 0.0, "b_per_expert_ms": 0.0, "recommended_slots": 0},
+            {"id": "/franken_prof", "vendor": "SYCL", "a_ipc_ms": 0.026, "b_per_expert_ms": 0.011, "recommended_slots": 13582},
+        ],
+    }), encoding="utf-8")
+
+    plan = select_tier_plan([b70, xtx], profile_path=prof, shm_prefix="/franken_unit")
+    assert plan.primary is not None and plan.primary.vendor == "hip"
+    assert len(plan.agents) == 1 and plan.agents[0].vendor == "sycl"
+
+
+def test_serve_passthrough_stdout_cleanliness(tmp_path: Path) -> None:
+    """When invoked as server.py's 'exe' with --serve, stdout must contain ONLY strata's protocol lines."""
+    dummy_primary = tmp_path / "dummy_strata.py"
+    dummy_primary.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "assert '--' not in sys.argv[1:], f'unstripped separator: {sys.argv}'\n"
+        "assert '--serve' in sys.argv[1:], f'missing --serve: {sys.argv}'\n"
+        "print('INFO max_context=32768', flush=True)\n"
+        "print('READY', flush=True)\n"
+        "line = sys.stdin.readline().strip()\n"
+        "if line == 'QUIT':\n"
+        "    print('BYE', flush=True)\n",
+        encoding="utf-8",
+    )
+    dummy_primary.chmod(0o755)
+
+    launcher = Path(_REPO_ROOT) / "franken" / "launcher" / "franken_launch.py"
+    res = subprocess.run(
+        [
+            str(launcher),
+            "--serve",
+            "--primary-bin", str(dummy_primary),
+            "--agents", "none",
+            "--",
+            "--pack", str(tmp_path / "pack"),
+            "--max-context", "32768",
+        ],
+        input="QUIT\n",
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 0, f"stderr={res.stderr}"
+    assert res.stdout.splitlines() == ["INFO max_context=32768", "READY", "BYE"]
+
+
+def test_serve_http_config_and_command_assembly(tmp_path: Path) -> None:
+    pack = tmp_path / "packs" / "unsloth-ud-iq4_xs"
+    (pack / "tokenizer").mkdir(parents=True)
+    wrapper = Path(_REPO_ROOT) / "franken" / "launcher" / "franken_launch.py"
+
+    cfg = build_serve_http_config(
+        pack_dir=str(pack),
+        engine_args=["--serve", "--pack", str(pack), "--max-context", "32768", "--kv", "int8"],
+        launcher_flags=["--cost-model", "on", "--hw-profile", "/tmp/hw.json"],
+        wrapper_exe=wrapper,
+        model_name="qwen3.8-ud-iq4xs",
+        backend="hip",
+        host="127.0.0.1",
+        cwd=tmp_path,
+    )
+    assert cfg["exe"] == str(wrapper)
+    assert cfg["tokenizer"] == str(pack / "tokenizer")
+    assert cfg["model_name"] == "qwen3.8-ud-iq4xs"
+    assert cfg["backend"] == "hip"
+    assert cfg["host"] == "127.0.0.1"
+    assert "--serve" not in cfg["args"]
+    assert cfg["args"] == [
+        "--cost-model", "on", "--hw-profile", "/tmp/hw.json",
+        "--",
+        "--pack", str(pack), "--max-context", "32768", "--kv", "int8",
+    ]
+
+    cfg_path = tmp_path / "serve.json"
+    cmd_key = build_serve_http_command(
+        config_path=cfg_path,
+        host="127.0.0.1",
+        port=8080,
+        api_key="sk-local-test",
+        server_python="/usr/bin/python3",
+        repo_root=Path(_REPO_ROOT),
+    )
+    assert cmd_key == [
+        "/usr/bin/python3",
+        str(Path(_REPO_ROOT) / "terminal" / "serve" / "server.py"),
+        "--engine", "strata",
+        "--config", str(cfg_path),
+        "--host", "127.0.0.1",
+        "--port", "8080",
+        "--api-key", "sk-local-test",
+    ]
+
+    cmd_nokey = build_serve_http_command(
+        config_path=cfg_path,
+        host="127.0.0.1",
+        port=8090,
+        no_api_key=True,
+        server_python="/usr/bin/python3",
+        repo_root=Path(_REPO_ROOT),
+    )
+    assert "--no-api-key" in cmd_nokey and "--api-key" not in cmd_nokey
+
+
+def test_serve_subcommand_alias() -> None:
+    """`strata franken serve ...` / `franken-strata serve ...` maps cleanly to `--serve-http`."""
+    norm = normalize_cli_argv(["serve", "--port", "8080", "--model-name", "ud-iq4xs", "--", "--pack", "/p"])
+    assert norm[0] == "--serve-http"
+    ap = build_arg_parser()
+    ns, rest = ap.parse_known_args(norm)
+    assert ns.serve_http is True
+    assert ns.port == 8080
+    assert ns.model_name == "ud-iq4xs"
+    assert "--pack" in rest and "/p" in rest
+
+    # Pass-through `--serve` from server.py must NOT be abbreviated into `--serve-http`.
+    ns_pt, rest_pt = ap.parse_known_args(normalize_cli_argv(["--serve", "--cost-model", "on", "--", "--pack", "/p"]))
+    assert ns_pt.serve_http is False
+    assert "--serve" in rest_pt

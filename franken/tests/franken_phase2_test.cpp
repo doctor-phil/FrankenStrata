@@ -452,6 +452,88 @@ void test_online_cost_model_gating() {
     std::printf("[PASS] test_online_cost_model_gating\n");
 }
 
+void test_cost_model_cold_start_spike_resilience() {
+    // 1. Seeded model: a 20 ms cold-start spike on round 0 followed by steady 0.08 ms rounds
+    //    must NOT poison a_ipc or lock out dispatch.
+    {
+        fc::TierController ctrl;
+        std::vector<fp::AgentTier*> dummy(1, nullptr);
+        ctrl.init(48, 512, dummy, /*cost_model_enabled=*/true, /*max_swaps=*/8);
+
+        pr::HwProfile prof{};
+        prof.cpu.ms_base = 0.038;
+        prof.cpu.ms_per_expert = 0.049;
+        ctrl.seed_from_profile(prof);
+
+        // Seed agent prior directly via LinearLatencyModel::observe/seed equivalence:
+        // first establish steady prior, then hit it with a 20 ms cold spike.
+        for (int i = 0; i < 6; ++i) {
+            ctrl.observe_agent(0, (i % 4) + 1, 0.03 + 0.01 * double((i % 4) + 1));
+        }
+        assert(ctrl.agent_model(0).ready());
+        ctrl.observe_agent(0, 4, 20.0);  // single cold-start spike!
+        ctrl.observe_agent(0, 4, 0.08);
+        ctrl.observe_agent(0, 6, 0.10);
+        assert(ctrl.agent_model(0).a < 0.25);
+        assert(ctrl.should_dispatch_agent(0, 4, 1));
+        assert(ctrl.gated_rounds() == 0);
+    }
+
+    // 2. Unseeded model: a 20 ms round-0 spike inside the initial warmup window must be
+    //    rejected by the robust median initializer.
+    {
+        fc::LinearLatencyModel m{};
+        m.observe(4, 20.0);  // round-0 cold-load outlier
+        m.observe(1, 0.04);
+        m.observe(2, 0.06);
+        m.observe(4, 0.08);
+        m.observe(6, 0.10);
+        m.observe(8, 0.12);
+        assert(m.ready());
+        assert(m.a < 0.15);
+        assert(m.predict(4) < 0.20);
+    }
+
+    // 3. Sustained transient stall followed by recovery via periodic exploration probes:
+    //    verify genuine slowdown gates off, exploration probes every 16 gated rounds,
+    //    and recovered 0.08 ms latency re-admits the agent quickly.
+    {
+        fc::TierController ctrl;
+        std::vector<fp::AgentTier*> dummy(1, nullptr);
+        ctrl.init(48, 512, dummy, /*cost_model_enabled=*/true, /*max_swaps=*/8);
+        pr::HwProfile prof{};
+        prof.cpu.ms_base = 0.04;
+        prof.cpu.ms_per_expert = 0.05;  // T_cpu(4) = 0.24 ms
+        ctrl.seed_from_profile(prof);
+
+        for (int i = 0; i < 6; ++i) ctrl.observe_agent(0, 4, 0.08);
+        assert(ctrl.should_dispatch_agent(0, 4, 0));
+
+        // Sustained 5 ms stall (>= 3 consecutive high samples) legitimately gates agent off.
+        for (int i = 0; i < 10; ++i) ctrl.observe_agent(0, 4, 5.0);
+        assert(!ctrl.should_dispatch_agent(0, 4, 0));
+
+        // Drive rounds while agent has recovered to 0.08 ms: periodic exploration probes
+        // must fire and pull the model back into admitting normal rounds.
+        int probes = 0;
+        bool recovered = false;
+        for (int r = 0; r < 600; ++r) {
+            if (ctrl.should_dispatch_agent(0, 4, 0)) {
+                ++probes;
+                ctrl.observe_agent(0, 4, 0.08);
+                // Check if two consecutive rounds admit (meaning non-probe normal admission).
+                if (ctrl.should_dispatch_agent(0, 4, 0)) {
+                    recovered = true;
+                    break;
+                }
+            }
+        }
+        assert(probes > 0 && recovered);
+    }
+
+    std::printf("[PASS] test_cost_model_cold_start_spike_resilience\n");
+}
+
 }  // namespace
 
 int main() {
@@ -460,6 +542,7 @@ int main() {
     test_promote_demote_resync_over_shm();
     test_cascade_swap_planner();
     test_online_cost_model_gating();
+    test_cost_model_cold_start_spike_resilience();
     std::printf("ALL franken_phase2_test CHECKS PASSED\n");
     return 0;
 }

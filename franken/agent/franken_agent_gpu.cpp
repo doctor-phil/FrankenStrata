@@ -229,59 +229,123 @@ public:
         if (!ck(cudaSetDevice(device_), "cudaSetDevice", err)) return false;
         const cpu::ExpertLayout& lay = cpu::expert_layout();
 
-        std::lock_guard<std::mutex> lk(res_mu_);
-        cache_.close();
-        res_.assign(size_t(g_.n_layers) * size_t(g_.n_expert), strata::core::kNotResident);
-        free_slots_.clear();
-        out_loaded.clear();
+        {
+            std::lock_guard<std::mutex> lk(res_mu_);
+            cache_.close();
+            res_.assign(size_t(g_.n_layers) * size_t(g_.n_expert), strata::core::kNotResident);
+            free_slots_.clear();
+            out_loaded.clear();
 
-        std::vector<std::pair<int32_t, int32_t>> pick;
-        std::vector<int64_t> sizes;
-        std::vector<uint8_t> seen(size_t(g_.n_layers) * size_t(g_.n_expert), 0);
-        uint64_t used = 0;
-        const uint64_t max_b256 = (lay.max_blob + 255) / 256 * 256;
+            std::vector<std::pair<int32_t, int32_t>> pick;
+            std::vector<int64_t> sizes;
+            std::vector<uint8_t> seen(size_t(g_.n_layers) * size_t(g_.n_expert), 0);
+            uint64_t used = 0;
+            const uint64_t max_b256 = (lay.max_blob + 255) / 256 * 256;
 
-        for (const auto& [l, e] : pairs) {
-            if (l < 0 || l >= g_.n_layers || e < 0 || e >= g_.n_expert) continue;
-            const size_t idx = size_t(l) * size_t(g_.n_expert) + size_t(e);
-            if (seen[idx]) continue;
-            const uint64_t b = lay.blob_bytes(l);
-            const uint64_t b256 = lay.native ? ((b + 255) / 256 * 256) : lay.max_blob;
-            if (used + b256 > vram_budget_) break;
-            if (max_slots_ > 0 && pick.size() >= size_t(max_slots_)) break;
-            seen[idx] = 1;
-            used += b256;
-            pick.emplace_back(l, e);
-            sizes.push_back(int64_t(b));
-        }
-        if (pick.empty()) return true;
+            for (const auto& [l, e] : pairs) {
+                if (l < 0 || l >= g_.n_layers || e < 0 || e >= g_.n_expert) continue;
+                const size_t idx = size_t(l) * size_t(g_.n_expert) + size_t(e);
+                if (seen[idx]) continue;
+                const uint64_t b = lay.blob_bytes(l);
+                const uint64_t b256 = lay.native ? ((b + 255) / 256 * 256) : lay.max_blob;
+                if (used + b256 > vram_budget_) break;
+                if (max_slots_ > 0 && pick.size() >= size_t(max_slots_)) break;
+                seen[idx] = 1;
+                used += b256;
+                pick.emplace_back(l, e);
+                sizes.push_back(int64_t(b));
+            }
+            if (pick.empty()) return true;
 
-        const bool use_uniform = !lay.native || (uint64_t(pick.size()) * max_b256 <= vram_budget_);
-        const bool opened = use_uniform
-            ? cache_.open(int64_t(pick.size()), g_.n_layers, g_.n_expert, int64_t(max_b256), err)
-            : cache_.open_sized(sizes, g_.n_layers, g_.n_expert, err);
-        if (!opened) return false;
-        if (!ck(cudaDeviceSynchronize(), "arena zeroing", err)) return false;
+            const bool use_uniform = !lay.native || (uint64_t(pick.size()) * max_b256 <= vram_budget_);
+            const bool opened = use_uniform
+                ? cache_.open(int64_t(pick.size()), g_.n_layers, g_.n_expert, int64_t(max_b256), err)
+                : cache_.open_sized(sizes, g_.n_layers, g_.n_expert, err);
+            if (!opened) return false;
+            if (!ck(cudaDeviceSynchronize(), "arena zeroing", err)) return false;
 
-        for (const auto& [l, e] : pick) {
-            const int32_t slot = cache_.admit(l, e);
-            const uint8_t* b = file_src_->blob(l, e);
-            if (slot < 0 || b == nullptr) {
-                err = "GpuAgentBackend::open_fill: blob read or admit failed";
+            for (const auto& [l, e] : pick) {
+                const int32_t slot = cache_.admit(l, e);
+                const uint8_t* b = file_src_->blob(l, e);
+                if (slot < 0 || b == nullptr) {
+                    err = "GpuAgentBackend::open_fill: blob read or admit failed";
+                    return false;
+                }
+                if (!cache_.fill_slot_blocking(slot, b, err, int64_t(lay.blob_bytes(l)))) return false;
+                res_[size_t(l) * size_t(g_.n_expert) + size_t(e)] = slot;
+                out_loaded.emplace_back(l, e);
+            }
+
+            const auto [l0, e0] = out_loaded.front();
+            const int32_t s0 = res_[size_t(l0) * size_t(g_.n_expert) + size_t(e0)];
+            if (!cache_.verify_slot(s0, file_src_->blob(l0, e0), err, int64_t(lay.blob_bytes(l0)))) {
                 return false;
             }
-            if (!cache_.fill_slot_blocking(slot, b, err, int64_t(lay.blob_bytes(l)))) return false;
-            res_[size_t(l) * size_t(g_.n_expert) + size_t(e)] = slot;
-            out_loaded.emplace_back(l, e);
+            std::fprintf(stderr, "franken-agent-gpu: verified slot 0, resident %zu experts (%.2f GiB VRAM, %s slots)\n",
+                         out_loaded.size(), cache_.gib(), use_uniform ? "uniform" : "sized");
         }
 
-        const auto [l0, e0] = out_loaded.front();
-        const int32_t s0 = res_[size_t(l0) * size_t(g_.n_expert) + size_t(e0)];
-        if (!cache_.verify_slot(s0, file_src_->blob(l0, e0), err, int64_t(lay.blob_bytes(l0)))) {
-            return false;
+        // Warm up one representative resident expert per distinct (gu_type, d_type, had_gu, had_d)
+        // layer format across 1..3 rows BEFORE posting OPEN_ACK so HIP/CUDA code-object loading
+        // finishes upfront instead of causing round-0 latency spikes or salvages.
+        struct FmtKey {
+            int gu_type = 0, d_type = 0;
+            bool had_gu = false, had_d = false;
+            bool operator==(const FmtKey& o) const {
+                return gu_type == o.gu_type && d_type == o.d_type &&
+                       had_gu == o.had_gu && had_d == o.had_d;
+            }
+        };
+        std::vector<std::pair<FmtKey, std::pair<int32_t, int32_t>>> warm_targets;
+        if (lay.native) {
+            for (const auto& [l, e] : out_loaded) {
+                const cpu::NativeFmt& f = lay.fmt[size_t(l)];
+                const FmtKey key{f.gu_type, f.d_type, f.had_gu, f.had_d};
+                bool dup = false;
+                for (const auto& wt : warm_targets) {
+                    if (wt.first == key) { dup = true; break; }
+                }
+                if (!dup) warm_targets.push_back({key, {l, e}});
+            }
+        } else {
+            warm_targets.push_back({FmtKey{}, out_loaded.front()});
         }
-        std::fprintf(stderr, "franken-agent-gpu: verified slot 0, resident %zu experts (%.2f GiB VRAM, %s slots)\n",
-                     out_loaded.size(), cache_.gib(), use_uniform ? "uniform" : "sized");
+
+        const uint64_t wt0 = fi::now_ns();
+        const int32_t max_r = std::min<int32_t>(3, std::min<int32_t>(int32_t(cap_tok_), int32_t(cap_ent_)));
+        std::vector<float> warm_x(size_t(std::max(1, max_r)) * size_t(g_.n_embd), 0.0f);
+        std::vector<uint8_t> warm_q8(
+            size_t(std::max(1, max_r)) * size_t(g_.n_embd / 32) * fw::kQ8_1BlockBytes, 0);
+        std::vector<float> warm_out(size_t(std::max(1, max_r)) * size_t(g_.n_embd), 0.0f);
+        for (const auto& [key, le] : warm_targets) {
+            const int32_t wl = le.first;
+            const int32_t we = le.second;
+            const bool can_q8 = lay.native && !key.had_gu;
+            for (int32_t r = 1; r <= max_r; ++r) {
+                int32_t wids[3] = {we, we, we};
+                int32_t wkind[3] = {3, 3, 3};
+                std::string werr;
+                if (r == 1) {
+                    if (!compute_slot_ex(wl, 1, 1, wids, wkind, warm_x.data(),
+                                         fw::kDescFlagCompactOut, warm_out.data(), werr)) {
+                        std::fprintf(stderr, "franken-agent-gpu: warmup warning (L%d fp32 r=1): %s\n",
+                                     wl, werr.c_str());
+                    }
+                }
+                const uint32_t flags = can_q8
+                    ? (fw::kDescFlagActQ8_1 | fw::kDescFlagCompactOut)
+                    : fw::kDescFlagCompactOut;
+                const void* xptr = can_q8 ? static_cast<const void*>(warm_q8.data())
+                                          : static_cast<const void*>(warm_x.data());
+                if (!compute_slot_ex(wl, r, 1, wids, wkind, xptr, flags, warm_out.data(), werr)) {
+                    std::fprintf(stderr, "franken-agent-gpu: warmup warning (L%d r=%d): %s\n",
+                                 wl, r, werr.c_str());
+                }
+            }
+        }
+        const double warm_ms = double(fi::now_ns() - wt0) / 1e6;
+        std::fprintf(stderr, "franken-agent-gpu: warmed %zu format(s) (1..%d rows) in %.1f ms\n",
+                     warm_targets.size(), max_r, warm_ms);
         return true;
     }
 
