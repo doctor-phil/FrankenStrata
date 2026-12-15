@@ -15,6 +15,9 @@
 #include <vector>
 
 #include "hy4_cpu_experts.h"
+#ifdef STRATA_HAVE_FRANKEN
+#include "franken/primary/engine_adapter.hpp"
+#endif
 #include "hy4_engram.h"
 #include "hy4_gpu_model.hip.h"
 #include "strata/core/volta_forever.hpp"
@@ -2333,6 +2336,31 @@ public:
         dec_pcie_cpu_experts += (uint64_t)n_cpu_tier2;
         const bool want_cal = (dec_pcie_share < 0.0) && !vcache_frozen && !dec_cal[cal_bkt].calibrated && !has_cold_miss;
         const double t_cpu_sub = (n_cpu_pairs > 0 && want_cal) ? now_s() : 0.0;
+#ifdef STRATA_HAVE_FRANKEN
+        int32_t n_franken_pairs = 0;
+        const bool franken_on = franken_adapter != nullptr && franken_adapter->active() &&
+                                uint32_t(T) <= franken::wire::kDefaultMaxTokens &&
+                                uint32_t(T * 16) <= franken::wire::kDefaultMaxEntries;
+        if (franken_on && n_cpu_pairs > 0) {
+            const int P = T * 16;
+            franken_kind.assign(static_cast<size_t>(P), 0);
+            for (int i = 0; i < P; ++i) {
+                if (h_use[i] && franken_adapter->holds_any(ml, hidx_p[i])) {
+                    franken_kind[static_cast<size_t>(i)] = 3;
+                }
+            }
+            n_franken_pairs = franken_adapter->dispatch_layer(
+                ml, hz_p, hidx_p, T, 16, franken_kind.data(), /*allow_q8_1=*/false);
+            if (n_franken_pairs > 0) {
+                for (int i = 0; i < P; ++i) {
+                    if (franken_kind[static_cast<size_t>(i)] == 3) {
+                        h_use[i] = 0;
+                        --n_cpu_pairs;
+                    }
+                }
+            }
+        }
+#endif
         if (n_cpu_pairs > 0) {
             cpu.submit(ml, T, hz_p, hidx_p, hw_p, h_use.data(), h_zcpu);
         }
@@ -2464,13 +2492,70 @@ public:
             if (ml + 1 < 41 && prev_cpu_miss_n[ml + 1] > 0) {
                 cpu.prefetch_experts(ml + 1, prev_cpu_miss[ml + 1], prev_cpu_miss_n[ml + 1]);
             }
+#ifdef STRATA_HAVE_FRANKEN
+            if (franken_on && n_franken_pairs > 0) {
+                if (franken_rows.size() < size_t(T * 16) * 1536) franken_rows.resize(size_t(T * 16) * 1536, 0.0f);
+                franken_salvaged.clear();
+                (void)franken_adapter->finish_and_salvage(franken_rows.data(), franken_salvaged);
+                std::vector<uint8_t> salv_use(size_t(T * 16), 0);
+                bool any_salv = false;
+                for (int i = 0; i < T * 16; ++i) {
+                    if (franken_kind[size_t(i)] != 3) continue;
+                    if (std::find(franken_salvaged.begin(), franken_salvaged.end(), i) != franken_salvaged.end()) {
+                        salv_use[size_t(i)] = 1;
+                        any_salv = true;
+                    } else {
+                        const int t = i / 16;
+                        const float w = hw_p[i];
+                        const float* row = franken_rows.data() + size_t(i) * 1536;
+                        float* dst = h_zcpu + size_t(t) * 1536;
+                        for (int d = 0; d < 1536; ++d) dst[d] += w * row[d];
+                    }
+                }
+                if (any_salv) {
+                    cpu.submit(ml, T, hz_p, hidx_p, hw_p, salv_use.data(), h_zcpu, /*accumulate=*/true);
+                    cpu.wait();
+                }
+            }
+#endif
             HCK(hipMemcpyAsync(d_zcpu, h_zcpu, nz * 4, hipMemcpyHostToDevice, st));
             d_zcpu_dirty = true;
         } else {
-            (void)n_cpu_experts;
-            if (d_zcpu_dirty) {
-                HCK(hipMemsetAsync(d_zcpu, 0, nz * 4, st));
-                d_zcpu_dirty = false;
+#ifdef STRATA_HAVE_FRANKEN
+            if (franken_on && n_franken_pairs > 0) {
+                if (franken_rows.size() < size_t(T * 16) * 1536) franken_rows.resize(size_t(T * 16) * 1536, 0.0f);
+                std::memset(h_zcpu, 0, nz * 4);
+                franken_salvaged.clear();
+                (void)franken_adapter->finish_and_salvage(franken_rows.data(), franken_salvaged);
+                std::vector<uint8_t> salv_use(size_t(T * 16), 0);
+                bool any_salv = false;
+                for (int i = 0; i < T * 16; ++i) {
+                    if (franken_kind[size_t(i)] != 3) continue;
+                    if (std::find(franken_salvaged.begin(), franken_salvaged.end(), i) != franken_salvaged.end()) {
+                        salv_use[size_t(i)] = 1;
+                        any_salv = true;
+                    } else {
+                        const int t = i / 16;
+                        const float w = hw_p[i];
+                        const float* row = franken_rows.data() + size_t(i) * 1536;
+                        float* dst = h_zcpu + size_t(t) * 1536;
+                        for (int d = 0; d < 1536; ++d) dst[d] += w * row[d];
+                    }
+                }
+                if (any_salv) {
+                    cpu.submit(ml, T, hz_p, hidx_p, hw_p, salv_use.data(), h_zcpu, /*accumulate=*/true);
+                    cpu.wait();
+                }
+                HCK(hipMemcpyAsync(d_zcpu, h_zcpu, nz * 4, hipMemcpyHostToDevice, st));
+                d_zcpu_dirty = true;
+            } else
+#endif
+            {
+                (void)n_cpu_experts;
+                if (d_zcpu_dirty) {
+                    HCK(hipMemsetAsync(d_zcpu, 0, nz * 4, st));
+                    d_zcpu_dirty = false;
+                }
             }
         }
         (void)w_tot;
@@ -3458,6 +3543,12 @@ public:
         return true;
     }
     bool prof = false;
+#ifdef STRATA_HAVE_FRANKEN
+    franken::primary::EngineAdapter* franken_adapter = nullptr;
+    std::vector<int32_t> franken_kind;
+    std::vector<float> franken_rows;
+    std::vector<int32_t> franken_salvaged;
+#endif
     double p_eng = 0, p_attn_swa = 0, p_attn_sp = 0, p_mlp0 = 0, p_moe = 0;
     void prof_report(const char* what) {
         if (!prof) return;

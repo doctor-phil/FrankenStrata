@@ -56,6 +56,12 @@ struct BackendOpts {
     std::string vision_path;
     std::string vision_reader = "auto";  // --vision-reader auto|gpu|cpu: which reader pictures use (ink_vision_policy.h); auto = the 24 GB rule on the card's real memory
     int vision_idle_s = -1;      // --vision-idle-s N: seconds without a picture before the NVIDIA GPU reader gives its memory back (< 0 = 120, 0 = never)
+    // FrankenStrata opt-in foreign-vendor agent tiers (--franken-agent SHM[,slots=N], repeatable)
+    std::vector<std::string> franken_agents;
+    std::string franken_profile;
+    bool franken_cost_model = true;
+    int franken_adapt_swaps = 8;
+    double franken_deadline_ms = 0.0;
 };
 
 struct BackendStats {

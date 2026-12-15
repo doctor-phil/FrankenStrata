@@ -33,6 +33,7 @@
 #include "../ink_elastic_sec4.hpp"
 #include "strata/platform/vram_guard.hpp"
 #include "strata/platform/vram_guard_driver.hpp"
+#include "franken/primary/engine_adapter.hpp"
 #if defined(__linux__)
 #include "strata/platform/numa_balancing.hpp"
 #endif
@@ -2403,6 +2404,40 @@ public:
             if (!hybrid_.init(n_dir, max_exp_bytes, hybrid_cache_budget, mem_info_.is_uma, opts.threads, err)) {
                 return false;
             }
+        }
+        if (!opts.franken_agents.empty() && !model.path.empty()) {
+            franken::wire::PackIdentity pid{};
+            if (!franken::ipc::compute_single_file_identity(model.path, pid, err)) return false;
+            franken::wire::Geometry fg{};
+            fg.n_layers = c_.n_phys;
+            fg.n_expert = c_.n_experts;
+            fg.k = c_.top_k;
+            fg.n_embd = c_.hidden;
+            fg.max_tokens = franken::wire::kDefaultMaxTokens;
+            fg.max_entries = franken::wire::kDefaultMaxEntries;
+            fg.pack = pid;
+            std::vector<uint64_t> fblobs(static_cast<size_t>(c_.n_phys), 0);
+            std::vector<uint8_t> claimed(static_cast<size_t>(c_.n_phys * c_.n_experts), 0);
+            for (int l = 0; l < c_.n_phys; ++l) {
+                for (int e = 0; e < c_.n_experts; ++e) {
+                    const int di = model.dir_index_of[static_cast<size_t>(l * c_.n_experts + e)];
+                    if (di >= 0 && uint64_t(adj_dir_[di].body_bytes) > fblobs[static_cast<size_t>(l)]) {
+                        fblobs[static_cast<size_t>(l)] = uint64_t(adj_dir_[di].body_bytes);
+                    }
+                    if (h_layer_exps_[l][e].body != nullptr) {
+                        claimed[static_cast<size_t>(l * c_.n_experts + e)] = 1;
+                    }
+                }
+            }
+            franken::primary::EngineAdapterConfig fcfg{};
+            fcfg.agent_specs = opts.franken_agents;
+            fcfg.profile_path = opts.franken_profile;
+            fcfg.cost_model = opts.franken_cost_model;
+            fcfg.adapt_swaps = opts.franken_adapt_swaps;
+            fcfg.deadline_ms = opts.franken_deadline_ms;
+            std::vector<std::pair<int32_t, int32_t>> ranked;
+            if (!franken_adapter_.open_agents(fcfg, fg, fblobs, ranked, claimed, err)) return false;
+            franken_rows_.resize(static_cast<size_t>(franken::wire::kDefaultMaxEntries) * static_cast<size_t>(c_.hidden), 0.0f);
         }
 
         // Build per-layer GPU expert descriptor tables [128] & per-layer codec class (0=all S_K, 1=all SF4, 2=all MX8, 3=mixed)
@@ -10868,6 +10903,11 @@ private:
                 std::memset(eid_to_mx8, -1, sizeof(eid_to_mx8));
                 const int32_t* h_ids = hybrid_.h_ids();
                 const float*   h_ws  = hybrid_.h_ws();
+                const bool franken_on = franken_adapter_.active() &&
+                                        uint32_t(B) <= franken::wire::kDefaultMaxTokens &&
+                                        uint32_t(B * c_.top_k) <= franken::wire::kDefaultMaxEntries;
+                int32_t n_franken = 0;
+                if (franken_on) franken_kind_.assign(static_cast<size_t>(B * c_.top_k), 0);
 
                 for (int b = 0; b < B; ++b) {
                     for (int k = 0; k < c_.top_k; ++k) {
@@ -10889,6 +10929,11 @@ private:
                             step_exps[eid].dn_code = dir[dir_idx].dn_code_id;
                             any_gpu_exp = true;
                             any_cache_patch = true;
+                            continue;
+                        }
+                        // Opt-in FrankenStrata foreign-vendor GPU agent tier
+                        if (franken_on && franken_adapter_.holds_any(ip, eid)) {
+                            franken_kind_[static_cast<size_t>(b * c_.top_k + k)] = 3;
                             continue;
                         }
                         // MX8 RAM experts stream to GPU via double-buffered PCIe DMA (15x faster than scalar CPU MX8!)
@@ -10961,7 +11006,11 @@ private:
                     }
                 }
 
-                // OVERLAPPED EXECUTION: CPU computes S_K/SF4 RAM experts in DDR5 WHILE GPU computes VRAM + ElasticCache + double-buffered MX8!
+                // OVERLAPPED EXECUTION: Foreign FrankenStrata GPU agent(s) + CPU RAM experts + Primary VRAM experts!
+                if (franken_on) {
+                    n_franken = franken_adapter_.dispatch_layer(
+                        ip, hybrid_.h_x(), h_ids, B, c_.top_k, franken_kind_.data(), false);
+                }
                 if (!cpu_jobs.empty()) {
                     hybrid_.pool().launch_async(&cpu_jobs, hybrid_.h_x(), hybrid_.h_y(), B, D, c_.inter);
                 }
@@ -11012,8 +11061,47 @@ private:
                     }
                 }
                 const double hp_t2 = hyb_prof_.on ? HybProf::now() : 0.0;
+                bool have_host_y = !cpu_jobs.empty();
                 if (!cpu_jobs.empty()) {
                     hybrid_.pool().wait_and_reduce();
+                }
+                if (franken_on && n_franken > 0) {
+                    if (!have_host_y) {
+                        std::memset(hybrid_.h_y(), 0, static_cast<size_t>(B) * D * sizeof(float));
+                        have_host_y = true;
+                    }
+                    franken_salvaged_.clear();
+                    (void)franken_adapter_.finish_and_salvage(franken_rows_.data(), franken_salvaged_);
+                    for (int b = 0; b < B; ++b) {
+                        for (int k = 0; k < c_.top_k; ++k) {
+                            const int p = b * c_.top_k + k;
+                            const bool salv = std::find(franken_salvaged_.begin(), franken_salvaged_.end(), p) != franken_salvaged_.end();
+                            if (franken_kind_[static_cast<size_t>(p)] == 3 && !salv) {
+                                const float rw = h_ws[p];
+                                const float* row = franken_rows_.data() + static_cast<size_t>(p) * D;
+                                float* dst = hybrid_.h_y() + static_cast<size_t>(b) * D;
+                                for (int d = 0; d < D; ++d) dst[d] += rw * row[d];
+                            } else if (salv || franken_kind_[static_cast<size_t>(p)] == -1) {
+                                const int eid = h_ids[p];
+                                const int di = model_->dir_index_of[ip * c_.n_experts + eid];
+                                if (di >= 0 && !expert_ram_bodies_[di].empty()) {
+                                    std::vector<float> tmp(static_cast<size_t>(D), 0.0f);
+                                    strata::inkling2::eval_inkling2_expert(
+                                        expert_ram_bodies_[di].data(),
+                                        static_cast<strata::quant::sk::SkCode>(dir[di].gu_code_id),
+                                        static_cast<strata::quant::sk::SkCode>(dir[di].dn_code_id),
+                                        dir[di].dn_offset,
+                                        hybrid_.h_x() + static_cast<size_t>(b) * D,
+                                        static_cast<size_t>(D), static_cast<size_t>(c_.inter), tmp.data());
+                                    const float rw = h_ws[p];
+                                    float* dst = hybrid_.h_y() + static_cast<size_t>(b) * D;
+                                    for (int d = 0; d < D; ++d) dst[d] += rw * tmp[static_cast<size_t>(d)];
+                                }
+                            }
+                        }
+                    }
+                }
+                if (have_host_y) {
                     // Upload ONLY the tiny 9 KB/tok output vector (NOT 4.5 MB expert weights!) and accumulate!
                     (void)hipMemcpyAsync(hybrid_.d_cpu_y(), hybrid_.h_y(), static_cast<size_t>(B) * D * 4, hipMemcpyHostToDevice, stream_);
                     k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(moeout, hybrid_.d_cpu_y(), moeout, B * D);
@@ -15094,6 +15182,7 @@ private:
     }
 
     void cleanup() {
+        franken_adapter_.close();
         invalidate_graph();
         if (r9700_) {
             r9700_->release();
@@ -15254,6 +15343,10 @@ private:
     float* h_ep_y1_ = nullptr;
     HipBlasLtRunner blaslt_;
     HipHybridController hybrid_;
+    franken::primary::EngineAdapter franken_adapter_;
+    std::vector<int32_t> franken_kind_;
+    std::vector<float> franken_rows_;
+    std::vector<int32_t> franken_salvaged_;
     HybProf hyb_prof_;
     int blaslt_min_m_ = 16;
     // #6671: while a drafter's verify window runs (the tree verify, the chain verify of a recorded single slot), every linear

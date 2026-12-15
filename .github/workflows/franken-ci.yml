@@ -65,5 +65,8 @@ jobs:
           ctest --test-dir build-franken-ci -C Release
           -R "^franken_(ipc|phase2|phase3)_test$" --output-on-failure
 
-      - name: Run FrankenStrata launcher tests (pytest)
-        run: python -m pytest -v terminal/tests/terminal/test_franken_launcher.py
+      - name: Run FrankenStrata launcher & router tests (pytest)
+        run: >
+          python -m pytest -v
+          terminal/tests/terminal/test_franken_launcher.py
+          terminal/tests/terminal/test_franken_router.py

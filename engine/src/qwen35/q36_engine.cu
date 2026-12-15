@@ -44,6 +44,7 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #endif
+#include "franken/primary/engine_adapter.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -1620,6 +1621,10 @@ struct Engine {
     };
     PeerTier peer;
     int peer_device = -1, peer_slots = 0, peer_reserve_mib = 600;
+    franken::primary::EngineAdapter franken_adapter;
+    franken::primary::EngineAdapterConfig franken_cfg;
+    std::vector<int32_t> franken_kind;
+    std::vector<int32_t> franken_salvaged;
     std::string expert_profile, native_path;
     int64_t pos = 0;   // cells holding a processed token
     // activations [tmax][...]
@@ -3312,6 +3317,21 @@ struct Engine {
         const bool peer_on = peer.comp != nullptr && li < m->layers.size();
         if (peer_on) CK(cudaEventRecord(peer.ev_xq, st));
         const int n_peer = peer_on ? peer_share(li, T) : 0;
+        // Opt-in FrankenStrata foreign-vendor agent dispatch (overlaps with CPU pool).
+        int n_franken = 0;
+        const bool franken_on = franken_adapter.active() && li < m->layers.size() &&
+                                uint32_t(T) <= franken::wire::kDefaultMaxTokens &&
+                                uint32_t(n_ent) <= franken::wire::kDefaultMaxEntries;
+        if (franken_on) {
+            franken_kind.assign((size_t) n_ent, 0);
+            for (int e = 0; e < n_ent; ++e) {
+                const int x = h_ids[e];
+                const int8_t k = n_peer > 0 ? h_kind[(size_t) e] : (int8_t) (H.slot_of[(size_t) x] < 0 ? 1 : 0);
+                if (k != 0 && k != 2) franken_kind[(size_t) e] = -1;
+            }
+            n_franken = franken_adapter.dispatch_layer((int64_t) li, h_h, h_ids, T, Kp,
+                                                       franken_kind.data(), /*allow_q8_1=*/true);
+        }
         // the missed entries per expert (up to MAXT tokens per job)
         jobs.clear();
         std::vector<char> quantized((size_t) T, 0);
@@ -3330,6 +3350,7 @@ struct Engine {
             h_miss[e] = k != 0;
             if (k == 0) continue;
             if (k == 2 && cpu_chk == nullptr) continue;   // the second card computes this entry's row
+            if (franken_on && n_franken > 0 && franken_kind[(size_t) e] == 3) continue;  // foreign agent computes this row
             if (k != 2) ++n_cpu;
             const int t = e / Kp;
             if (!quantized[(size_t) t]) {
@@ -3349,15 +3370,36 @@ struct Engine {
             ++j.nt;
         }
         hy_cpu += n_cpu;
-        hy_gpu += n_ent - n_cpu - n_peer;
+        hy_gpu += n_ent - n_cpu - n_peer - n_franken;
         if (!jobs.empty()) pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
         hy_cpu_ms += ms_since(t0);
+        if (franken_on && n_franken > 0) {
+            franken_salvaged.clear();
+            (void) franken_adapter.finish_and_salvage(cpu_out, franken_salvaged);
+            if (!franken_salvaged.empty()) {
+                jobs.clear();
+                for (int32_t e : franken_salvaged) {
+                    const int t = e / Kp;
+                    if (!quantized[(size_t) t]) {
+                        C::native_quant_act(H.fmt, h_h + (size_t) t * N, acts + (size_t) t * C::kNativeActBytes);
+                        quantized[(size_t) t] = 1;
+                    }
+                    C::ExpertJobMulti j;
+                    j.blob = L.hblobs + (size_t) h_ids[e] * L.stride;
+                    j.nact[0] = acts + (size_t) t * C::kNativeActBytes;
+                    j.out[0] = cpu_out + (size_t) e * N;
+                    j.nt = 1;
+                    jobs.push_back(j);
+                }
+                pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
+            }
+        }
         if (n_peer > 0) {   // S7: this is the host blocked on card 1 (the rows it writes into cpu_out)
             const auto w0 = Clock::now();
             CK(cudaEventSynchronize(peer.ev_done));   // the upload below reads the peer's rows
             tier_wait_ms += ms_since(w0);
         }
-        if (n_cpu == 0 && n_peer == 0) return;
+        if (n_cpu == 0 && n_peer == 0 && n_franken == 0) return;
         CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
         k_merge_cpu<<<n_ent, kThreads, 0, st>>>(eparts, ecpu, d_miss, N);
@@ -4390,6 +4432,29 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // (layer, expert) and the rows can be compared bit for bit (see peer_share and moe_hybrid_cpu).
     const bool c0_check = std::getenv("STRATA_Q36_PEER_VS_C0") != nullptr;
     if (!open_peer_tier(m, E, mtp_only || c0_check ? 0 : (int64_t) S, err)) return false;
+    if (!E.franken_cfg.agent_specs.empty() && !m.layers.empty()) {
+        franken::wire::PackIdentity pid{};
+        if (!franken::ipc::compute_single_file_identity(E.native_path, pid, err)) return false;
+        franken::wire::Geometry fg{};
+        fg.n_layers = (int32_t) m.layers.size();
+        fg.n_expert = (int32_t) ne;
+        fg.k = (int32_t) m.top_k;
+        fg.n_embd = (int32_t) g.n_embd;
+        fg.max_tokens = franken::wire::kDefaultMaxTokens;
+        fg.max_entries = franken::wire::kDefaultMaxEntries;
+        fg.pack = pid;
+        std::vector<uint64_t> fblobs(m.layers.size(), 0);
+        for (size_t li = 0; li < m.layers.size(); ++li) fblobs[li] = m.layers[li].L.bytes;
+        std::vector<uint8_t> claimed(m.layers.size() * (size_t) ne, 0);
+        const int64_t keep0 = mtp_only ? 0 : std::min<int64_t>((int64_t) S, ne);
+        for (size_t li = 0; li < m.layers.size(); ++li) {
+            for (int64_t e = 0; e < keep0; ++e) claimed[li * (size_t) ne + (size_t) e] = 1;
+            for (int64_t e = 0; e < ne; ++e)
+                if (E.peer.has((int) li, e)) claimed[li * (size_t) ne + (size_t) e] = 1;
+        }
+        std::vector<std::pair<int32_t, int32_t>> ranked;
+        if (!E.franken_adapter.open_agents(E.franken_cfg, fg, fblobs, ranked, claimed, err)) return false;
+    }
     // the peer's rows start when card 0 has this layer's activation image: that event lives in card 0's context
     // (an event belongs to the device that created it, and these two cards may have no peer access to wait across)
     if (E.peer.comp != nullptr)
@@ -5338,6 +5403,7 @@ int serve(Engine& E) {
 
 int strata::qwen35::run(int argc, char** argv) {
     std::string model, tokens, force, dump_full, emb_file, dump_profile, expert_profile;
+    franken::primary::EngineAdapterConfig franken_cfg;
     int peer_device = -1, peer_slots = 0, peer_reserve = 600;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     double expert_vram = -1.0;
@@ -5389,6 +5455,14 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--peer-slots") peer_slots = std::atoi(next().c_str());          // 0: as many as fit
         else if (a == "--peer-reserve-mib" || a == "--peer-reserve") peer_reserve = std::atoi(next().c_str());  // left free on the peer
         else if (a == "--expert-profile") expert_profile = next();                    // STRP v1 ranked pairs
+        else if (a == "--franken-agent") franken_cfg.agent_specs.push_back(next());
+        else if (a == "--franken-profile") franken_cfg.profile_path = next();
+        else if (a == "--franken-cost-model") {
+            const std::string v = next();
+            franken_cfg.cost_model = (v != "off" && v != "0" && v != "false");
+        }
+        else if (a == "--franken-adapt-swaps") franken_cfg.adapt_swaps = std::atoi(next().c_str());
+        else if (a == "--franken-deadline-ms") franken_cfg.deadline_ms = std::atof(next().c_str());
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
             // the K / V cache's width: fp32 (default, the engine's own), fp16 (half), fp8/int8 (quarter) or fp4 (rotated q4_0).
@@ -5470,6 +5544,7 @@ int strata::qwen35::run(int argc, char** argv) {
     E.peer_device = peer_device;
     E.peer_slots = peer_slots;
     E.peer_reserve_mib = peer_reserve;
+    E.franken_cfg = franken_cfg;
     E.expert_profile = expert_profile;
     E.use_graph = graph;
     if (chunk == 0) {

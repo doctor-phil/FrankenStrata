@@ -25,9 +25,30 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
-## FrankenStrata (Mixed-Vendor Multi-GPU on Linux)
+## FrankenStrata (Cross-OS Mixed-Vendor Multi-GPU & Multi-Model Router)
 
-FrankenStrata extends Strata (`v0.2.23`, engine `0.1.70`) with process-per-vendor expert tiering over POSIX shared memory (`/dev/shm`) and non-private Linux futexes so GPUs from different vendors work together on one MoE model. Stock single-vendor Strata behavior stays unchanged unless `--franken-agent` or `franken-strata` is used.
+FrankenStrata extends Strata (`v0.2.31`, engine `0.1.80`) across **Linux, Windows, and macOS** with:
+
+1. **Process-per-vendor expert tiering (`--franken-agent` / `strata franken`)** so GPUs from different vendors pool VRAM on a single MoE model across all Strata engines (`strata` Flash-Next, `strata` Qwen4 `q4_lite` + Q4S, `strata-ling32`, `strata-inkling`, `strata-q36`, `strata-hy4`). Stock single-vendor Strata behavior stays byte-identical unless `--franken-agent` or `strata franken` is used.
+2. **Concurrent multi-vendor model serving (`strata franken serve-multi`)** behind a single OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) endpoint with true parallel execution on disjoint GPUs, automatic GPU-conflict unloading/reloading, and a built-in self-contained web dashboard (`GET /`).
+3. **KV-aware Elastic KV → Agent cascade** — when growing context evicts cold experts from primary VRAM (`--kv-grow`), `TierController::on_kv_evict` cascades them into agent GPU VRAM instead of dropping them to host RAM.
+
+### Engine, OS & Hardware Support Summary
+
+| Engine / Binary | Model Families | Linux (HIP / SYCL / CUDA / CPU) | Windows (MSVC + CUDA / HIP / SYCL / CPU) | macOS (Apple Silicon / CPU) |
+| --- | --- | --- | --- | --- |
+| `strata` (`flash_next`) | Qwen3.8-Flash-Next | **Hardware-verified** (RX 7900 XTX HIP + Arc Pro B70 SYCL) | IPC/launcher **CI-tested** (`windows-latest`); GPU not HW-tested | IPC/launcher **CI-tested** (`macos-latest`); Metal not HW-tested |
+| `strata` (`q4_lite` + Q4S) | Qwen4-35B-A3B (`.strata` & GGUF) | **Hardware-verified** (7900 XTX HIP + B70 SYCL, 16/16 exact, `17.50 -> 25.24 tok/s`) | IPC/launcher **CI-tested**; GPU not HW-tested | IPC/launcher **CI-tested**; Metal not HW-tested |
+| `strata-ling32` | Ling-3.2-Air (104B MoE) | **Compiled & fixture-verified** (HIP + SYCL + CPU, 12/12 exact) | IPC/launcher **CI-tested**; GPU not HW-tested | IPC/launcher **CI-tested**; GPU not HW-tested |
+| `strata-inkling` | Inkling-2-Mini (`.strata` v1.1) | **Compiled & live dual-card verified** (7900 XTX HIP + B70 SYCL `serve-multi`) | IPC/launcher **CI-tested**; GPU not HW-tested | IPC/launcher **CI-tested**; GPU not HW-tested |
+| `strata-q36` | Qwen3.6-35B-A3B / Ornith-1.5 | **Compiled** (HIP + SYCL + CPU); end-to-end GPU not HW-tested | IPC/launcher **CI-tested**; GPU not HW-tested | IPC/launcher **CI-tested**; GPU not HW-tested |
+| `strata-hy4` | Tencent Hy4-Flash | **Compiled** (HIP + CPU); end-to-end GPU not HW-tested | IPC/launcher **CI-tested**; GPU not HW-tested | IPC/launcher **CI-tested**; GPU not HW-tested |
+
+### Measured Highlights (RX 7900 XTX 24 GB HIP + Intel Arc Pro B70 32 GB SYCL)
+
+- **Qwen3.8-Flash-Next `UD-IQ4_XS` (55.43 GiB, 24,576 experts):** Mixed 7900 XTX + B70 (dynamic, CM on + `franken-profile`) reaches **52.59 tok/s** decode (**3.42×** Solo 7900 XTX `15.38 tok/s`, **+6.5%** over Solo B70 `49.40 tok/s`) and **223.10 tok/s** prefill (**64/64 exact**).
+- **Qwen4-35B-A3B Ultra `.strata` (27 GB, Q4S):** Mixed 7900 XTX + B70 jumps from **17.50 -> 25.24 tok/s** (**+44.2%**, **16/16 exact**, `337/337` rounds, `192/192` async promotes, `0` salvages).
+- **Concurrent Dual-Card `strata franken serve-multi` (`Inkling-2-Mini-SQv2-20.strata`, 19 GB):** Simultaneous `/v1/chat/completions` to RX 7900 XTX (`1.10 s`, 98 tok) and Arc Pro B70 (`1.64 s`, 98 tok) behind one endpoint completed in **1.64 s total wall time** (vs `2.74 s` serial sum), with zero-buffering SSE streaming and clean teardown.
 
 ### Full-Model Benchmark: Qwen3.8-Flash-Next `UD-IQ4_XS` (55.4 GiB, 24,576 experts)
 
@@ -71,11 +92,15 @@ Measured on the same rig running `Qwen3.8-Flash-Next Coder IQ1_M` (`prompt_deadl
 
 All capped and deterministic (`STRATA_PREFILL_CPU_SHARE=0`) mixed configurations match solo **64/64** tokens identically, and mid-generation `SIGKILL` of the SYCL agent falls back cleanly to host CPU with zero hangs or NaNs.
 
-### Serving as a Local OpenAI / Anthropic API (Copilot Custom Provider, Claude Code, OpenCode)
+### Serving Locally: Single Pooled Model (`serve`) or Concurrent Multi-Vendor Router (`serve-multi`)
 
-Start Strata's HTTP server (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`) backed by FrankenStrata mixed-GPU agents using `strata franken serve` (or `franken-strata serve` / `--serve-http`):
+*Platforms: Linux · Windows · macOS*
+
+<details open>
+<summary><b>Linux</b> — Single pooled model (<code>strata franken serve</code>) &amp; concurrent dual-GPU router (<code>strata franken serve-multi</code>)</summary>
 
 ```sh
+# Single pooled mixed-GPU model (e.g. 7900 XTX + Arc Pro B70 on one 55 GiB model)
 python3 terminal/strata.py franken serve \
   --host 127.0.0.1 --port 8080 \
   --model-name qwen3.8-flash-next-ud-iq4_xs \
@@ -84,23 +109,63 @@ python3 terminal/strata.py franken serve \
   -- \
   --pack /path/to/Strata-data/packs/unsloth-ud-iq4_xs \
   --native /path/to/Strata-data/models/unsloth-UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf \
-  --expert-cache auto \
-  --expert-profile terminal/data/expert-profile.bin \
-  --resident-budget-gib 43 \
-  --mtp /path/to/Strata-data/mtp/rt \
-  --spec 4 --spec-min-p 0.5 \
-  --max-context 32768 --kv int8 --prefill 512
+  --expert-cache auto --expert-profile terminal/data/expert-profile.bin \
+  --resident-budget-gib 43 --mtp /path/to/Strata-data/mtp/rt \
+  --spec 4 --spec-min-p 0.5 --max-context 32768 --kv int8 --prefill 512
+
+# Concurrent multi-vendor models behind one endpoint + dashboard (http://127.0.0.1:8080/)
+python3 terminal/strata.py franken serve-multi \
+  --config franken-models.json --host 127.0.0.1 --port 8080
 ```
 
-Connect **GitHub Copilot App (Custom Provider / BYOK)**, **OpenCode**, or **Claude Code**:
+</details>
+
+<details>
+<summary><b>Windows (PowerShell)</b> — Single pooled model &amp; concurrent multi-vendor router</summary>
+
+```powershell
+# Single pooled mixed-GPU model
+python terminal\strata.py franken serve `
+  --host 127.0.0.1 --port 8080 `
+  --model-name qwen3.8-flash-next-ud-iq4_xs `
+  --hw-profile C:\Strata-data\franken-hw-profile.json `
+  --cost-model on `
+  -- `
+  --pack C:\Strata-data\packs\unsloth-ud-iq4_xs `
+  --native C:\Strata-data\models\unsloth-UD-IQ4_XS\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf `
+  --expert-cache auto --max-context 32768 --kv int8 --prefill 512
+
+# Concurrent multi-vendor router + built-in dashboard (http://127.0.0.1:8080/)
+python terminal\strata.py franken serve-multi `
+  --config C:\Strata-data\franken-models.json --host 127.0.0.1 --port 8080
+```
+
+</details>
+
+<details>
+<summary><b>macOS (zsh / bash)</b> — Single pooled model &amp; multi-model router</summary>
+
+```sh
+# Inspect detected Apple Silicon / Metal devices
+python3 terminal/strata.py franken --plan
+
+# Multi-model router + built-in dashboard (http://127.0.0.1:8080/)
+python3 terminal/strata.py franken serve-multi \
+  --config ~/Strata-data/franken-models.json --host 127.0.0.1 --port 8080
+```
+
+</details>
+
+Connect **GitHub Copilot App (Custom Provider / BYOK)**, **OpenCode**, or **Claude Code** to either `serve` or `serve-multi`:
 
 | Client | Settings |
 | --- | --- |
-| **GitHub Copilot App** (Custom OpenAI Provider) | **Base URL:** `http://127.0.0.1:8080/v1` · **Model ID:** `qwen3.8-flash-next-ud-iq4_xs` · **API key:** any non-empty placeholder (e.g. `local`), or pass `--api-key <key>` |
+| **GitHub Copilot App** (Custom OpenAI Provider) | **Base URL:** `http://127.0.0.1:8080/v1` · **Model ID:** any model ID from `GET /v1/models` · **API key:** any non-empty placeholder (e.g. `local`), or your `--api-key` |
 | **Claude Code** (Anthropic Messages API) | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` · `ANTHROPIC_API_KEY=local` (or your `--api-key`) |
-| **OpenCode / OpenAI SDKs** | `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` · `model: qwen3.8-flash-next-ud-iq4_xs` |
+| **OpenCode / OpenAI SDKs** | `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` · `model: <id from /v1/models>` |
+| **Built-in Web Dashboard (`serve-multi`)** | Open `http://127.0.0.1:8080/` for live GPU assignment, Load/Unload controls, and direct links to each loaded model's Strata chat UI |
 
-See **[FRANKENSTRATA.md](FRANKENSTRATA.md)** for full architecture, profiler, dynamic controller, boxed Linux packaging, and usage.
+See **[FRANKENSTRATA.md](FRANKENSTRATA.md)** for full Linux / Windows / macOS setup, build instructions for every engine, hardware profiling, Elastic KV cascade, `franken-models.json` schema, and complete measured benchmarks.
 
 ## Models
 

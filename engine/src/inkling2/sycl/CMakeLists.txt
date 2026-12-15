@@ -48,3 +48,10 @@ endif()
 target_link_libraries(strata_inkling_sycl PUBLIC strata_inkling_core strata_zstd_dec)
 target_compile_definitions(strata_inkling_core PUBLIC INKLING_ENABLE_SYCL=1)
 target_link_libraries(strata-inkling PRIVATE strata_inkling_sycl)
+if(TARGET franken_ipc)
+  add_executable(franken-agent-inkling-sycl
+    "${_ink_eng_root}/../franken/agent/franken_agent_inkling.cpp"
+    "${_ink_eng_root}/../franken/agent/agent_loop.cpp")
+  target_compile_definitions(franken-agent-inkling-sycl PRIVATE INKLING_AGENT_SYCL=1)
+  target_link_libraries(franken-agent-inkling-sycl PRIVATE franken_ipc strata_inkling_core)
+endif()
