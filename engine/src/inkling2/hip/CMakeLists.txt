@@ -32,6 +32,7 @@ set(_ink_hip_src "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_backend.hip.cpp")
 set(_ink_hip_obj "${CMAKE_CURRENT_BINARY_DIR}/ink_hip_backend${CMAKE_CXX_OUTPUT_EXTENSION}")
 
 set(_ink_hip_inc
+  "-I${CMAKE_CURRENT_SOURCE_DIR}/../../../.."
   "-I${CMAKE_CURRENT_SOURCE_DIR}/../../.."
   "-I${CMAKE_CURRENT_SOURCE_DIR}/../../../include"
   "-I${CMAKE_CURRENT_SOURCE_DIR}/.."
@@ -133,3 +134,10 @@ endif()
 target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_HIP=1)
 target_link_libraries(strata-inkling PRIVATE strata_inkling_hip)
 target_link_libraries(strata_inkling_hip PUBLIC strata_inkling_core)
+if(TARGET franken_ipc)
+  add_executable(franken-agent-inkling-hip
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../../franken/agent/franken_agent_inkling.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../../franken/agent/agent_loop.cpp")
+  target_compile_definitions(franken-agent-inkling-hip PRIVATE INKLING_AGENT_HIP=1)
+  target_link_libraries(franken-agent-inkling-hip PRIVATE franken_ipc strata_inkling_hip)
+endif()

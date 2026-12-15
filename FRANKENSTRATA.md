@@ -1,93 +1,299 @@
 # FrankenStrata
 
-Cross-vendor expert tiers for Strata: one primary engine process gains expert rows from other vendors' GPUs by dispatching to one standalone agent process per foreign vendor over POSIX shared memory (`/dev/shm`) and non-private Linux futexes.
+Cross-OS, cross-vendor multi-GPU expert tiering and concurrent multi-model routing for Strata (`v0.2.31` / engine `0.1.80`).
 
-Built and verified on a Linux rig combining an **AMD Radeon RX 7900 XTX (24 GB, `gfx1100`, HIP)** and an **Intel Arc Pro B70 (32 GB, `bmg-g31`, SYCL)** with an **AMD Ryzen 9 5900XT (16C/32T, 64 GB DDR4)**. When `--franken-agent` is omitted, Strata runs its stock single-vendor path unchanged.
+- **Single-model mixed-vendor VRAM pooling (`--franken-agent`, `strata franken`):** One primary engine process dispatches expert rows to standalone per-vendor agent processes over shared memory. Because every GPU runtime (HIP, SYCL, CUDA, Metal, CPU) runs in its own OS process, vendor libraries never share an address space.
+- **Concurrent multi-vendor serving (`strata franken serve-multi`):** One OpenAI + Anthropic HTTP endpoint supervises multiple Strata child servers across disjoint or overlapping GPUs, running disjoint models in parallel with zero blocking and automatically draining/swapping on GPU overlap, plus a self-contained web dashboard at `GET /`.
+- **Opt-in only:** When `--franken-agent` is omitted, every Strata engine runs its stock single-vendor path unchanged.
+
+## Contents
+
+- [Engine, OS & Hardware Support Matrix](#engine-os--hardware-support-matrix)
+- [Architecture](#architecture)
+- [1. Prerequisites & Driver Setup (Linux · Windows · macOS)](#1-prerequisites--driver-setup-linux--windows--macos)
+- [2. Building Engines, Agents & Boxed Bundles (Linux · Windows · macOS)](#2-building-engines-agents--boxed-bundles-linux--windows--macos)
+- [3. Hardware Profiling, Dynamic Controller & Elastic KV Cascade](#3-hardware-profiling-dynamic-controller--elastic-kv-cascade)
+- [4. Running: CLI, Single-Model Server & Multi-Model Router (Linux · Windows · macOS)](#4-running-cli-single-model-server--multi-model-router-linux--windows--macos)
+- [5. Measured Results](#5-measured-results)
+- [6. What Was Tested vs Not Tested](#6-what-was-tested-vs-not-tested)
+
+## Engine, OS & Hardware Support Matrix
+
+| Engine Binary | Agent Binaries (`--engine`) | Model Family & Format | Hardware-Verified | CI-Compiled & Unit-Tested | Not Yet Hardware-Tested |
+| --- | --- | --- | --- | --- | --- |
+| `strata` (`flash_next`) | `franken-agent-{sycl,hip,cuda,cpu}` (`flash-next`) | Qwen3.8-Flash-Next (native IQ / canonical `s2`) | Linux RX 7900 XTX HIP + Arc Pro B70 SYCL (forward & reverse, `UD-IQ4_XS` & `Coder IQ1_M`) | Ubuntu, Windows MSVC, macOS (IPC/Phase 2/Phase 3 + launcher/router tests) | CUDA GPU, Windows GPU, macOS Metal, canonical `s2` |
+| `strata` (`q4_lite` + Q4S) | `franken-agent-{sycl,hip,cuda,cpu}` (`q4-lite`) | Qwen4-35B-A3B (`.strata` Compact/Balanced/Ultra & GGUF) | Linux RX 7900 XTX HIP + Arc Pro B70 SYCL (`Ultra.strata`, 16/16 exact, `17.50 -> 25.24 tok/s`) | Ubuntu, Windows, macOS (incl. Elastic KV cascade test) | CUDA GPU, Windows GPU, macOS Metal |
+| `strata-ling32` | `franken-agent-ling32-{hip,cuda,sycl,cpu}` (`ling32`) | Ling-3.2-Air (104B MoE, 40×512 `.strata`) | Linux HIP + CPU fixture parity (12/12 exact); HIP + SYCL AOT compiled | Ubuntu, Windows, macOS | Full 104B `.strata` live GPU run, CUDA/Windows/macOS GPU |
+| `strata-inkling` | `franken-agent-inkling-{hip,sycl,cpu}` (`inkling`) | Inkling-2-Mini (`.strata` v1.1) | Linux RX 7900 XTX HIP + Arc Pro B70 SYCL live concurrent `serve-multi` (`1.64 s` wall vs `2.74 s` serial) | Ubuntu, Windows, macOS | Cross-vendor pooled `--franken-agent` live run, CUDA/Windows/macOS GPU |
+| `strata-q36` | `franken-agent-q36-{hip,cuda,sycl,cpu}` (`q36`) | Qwen3.6-35B-A3B / Ornith-1.5 (`qwen35moe` GGUF) | HIP + SYCL AOT + CPU binaries compiled & linked | Ubuntu, Windows, macOS | Live end-to-end mixed-GPU run |
+| `strata-hy4` | `franken-agent-hy4-cpu` (`hy4`) | Tencent Hy4-Flash (`.strata`) | HIP primary + CPU agent compiled & linked | Ubuntu, Windows, macOS | Live end-to-end mixed-GPU run |
 
 ## Architecture
 
-- **One primary engine (`strata`, HIP or CUDA)** — owns the session, dense weights, KV cache, MTP drafter, routing, and Tier-0 hot experts in VRAM.
-- **One agent process per additional vendor** — standalone executables (`franken-agent-sycl`, `franken-agent-hip`, `franken-agent-cuda`, and vendor-free `franken-agent-cpu` for conformance/CI) containing only that vendor's `ExpertCache` and grouped expert kernels. Because each vendor runtime lives in its own OS process, HIP, SYCL, and CUDA libraries never share an address space.
-- **Row kind `3` concurrent overlap** — per-layer dispatch partitions routed experts into primary VRAM (`0`), PCIe share (`1`), in-process peer (`2`), foreign-vendor agent (`3`), and host CPU (`-1`). Agent-resident experts are excluded from `nmiss` so the PCIe share never steals them. Immediately after publishing `GpuPlanSink`, the primary rings each agent's `/dev/shm` doorbell (`FUTEX_WAKE`) so primary VRAM, foreign GPU agent(s), and host CPU overlap in parallel.
-- **Wire protocol (`franken/wire/franken_wire.hpp`, `franken_ipc.{hpp,cpp}`)** — one POSIX `/dev/shm` segment per agent holding the control block, descriptor ring (`R = 8`), row arena, SPSC control/ack rings (`OPEN`, `PROMOTE`, `DEMOTE`, `RESYNC`, `BYE`), `PackIdentity` verification, and a 10 ms heartbeat counter. Experts are named only as `(layer, expert)` into the shared pack; no device pointers or vendor types ever cross the wire.
-- **Phase 3 wire optimizations** — backward-compatible capability bits (`kCapQ8_1Activations`, `kCapCompactRows`) let the primary pre-quantize activations on the host with AVX2+F16C into canonical `block_q8_1` (36 B per 32 floats, 3.56x smaller than FP32) and upload straight to device `d_q8_` on native IQ layers without gate/up Hadamard rotation, while agents pack only `kind == 3` rows contiguously at the front of the row arena. Legacy v1 peers and CPU agents fall back automatically to FP32 and sparse rows.
-- **`Salvaged` CPU safety floor** — every agent row is recomputable on the host CPU pool. If an agent misses a round deadline or its heartbeat goes stale for 250 ms, the primary atomically transitions the slot word to `SlotState::Salvaged`, recomputes those rows immediately on CPU, and marks the agent `Dead` after repeated salvages or death. A crashed or `SIGKILL`ed agent never hangs or corrupts generation.
+- **Cross-OS shared memory & wake layer (`franken/wire/franken_ipc.{hpp,cpp}`):**
+  - **Linux:** POSIX `shm_open`/`mmap` (`/dev/shm`) + non-private `SYS_futex` (`FUTEX_WAIT`/`FUTEX_WAKE`) — works transparently across host ↔ Docker containers sharing `-v /dev/shm:/dev/shm`.
+  - **Windows (`_WIN32`):** Win32 `CreateFileMappingA`/`OpenFileMappingA`/`MapViewOfFile` (`Local\franken_...`) + bounded spin with named Win32 `Event` (`CreateEventA`/`SetEvent`/`WaitForSingleObject`) + `OVERLAPPED` `ReadFile` for concurrent offset reads.
+  - **macOS (`__APPLE__`):** POSIX `shm_open`/`mmap` (enforcing `<= 30`-char shm names for `PSHMNAMLEN`) + bounded spin and POSIX named semaphores / short timed wait.
+- **Reusable primary integration (`franken/primary/engine_adapter.hpp`):** Encapsulates `AgentTier` + `TierController` lifecycle (`open_agents`, `dispatch_layer`, `finish_and_salvage`, `on_adapt_round`, `on_kv_evict`) so every Strata engine wires in behind opt-in `--franken-agent` flags.
+- **Deterministic pack & single-file identity (`PackIdentity`):** Supports directory packs (`Native`, `Canonical`) and monolithic `.strata` / `.gguf` files (`PackFormat::SingleFile = 2`, file size + header/section FNV-1a fingerprint) across host/container mounts.
+- **Row kind `3` concurrent overlap:** Per-layer routing partitions experts into primary VRAM (`0`), PCIe share (`1`), in-process peer (`2`), foreign-vendor agent (`3`), and host CPU (`-1`). Agent experts are excluded from `nmiss` so PCIe share never steals them, and the primary rings each agent's doorbell immediately so primary GPU, foreign GPU(s), and CPU execute in parallel.
+- **Phase 3 wire optimizations:** Capability bits (`kCapQ8_1Activations`, `kCapCompactRows`) let the primary pre-quantize activations into canonical `block_q8_1` (36 B per 32 floats, 3.56× smaller than FP32) and return only `kind == 3` rows contiguously. Older peers and CPU agents fall back automatically to FP32 and sparse rows.
+- **`Salvaged` CPU safety floor:** Every agent row is recomputable on host CPU. If an agent misses `--franken-deadline-ms` or its 10 ms heartbeat goes stale for 250 ms, the primary atomically transitions the slot to `SlotState::Salvaged`, finishes on CPU, and marks the agent `Dead`. A `SIGKILL`ed or crashed agent never hangs or corrupts generation.
 
-## Optional Hardware Profiler (`franken-profile`)
+## 1. Prerequisites & Driver Setup (Linux · Windows · macOS)
 
-`franken-profile` measures your rig once and writes `franken-hw-profile.json`:
+*Jump to platform: Linux · Windows · macOS*
 
-- **Host CPU/RAM:** Benchmarks `strata_kernels_cpu` across a cold-DRAM working set larger than L3 cache (`>= 128 MiB`, 65+ distinct expert blobs) for batch sizes `1, 2, 4, 8`. When `--pack` is omitted, falls back to AVX-2-safe synthetic native IQ blobs (`cpu::act_quant_any()` + ggml-cpu) so non-AVX-512 CPUs run cleanly.
-- **Foreign agents:** Connects to each agent over `/dev/shm`, warms kernels during `OPEN`, times 16 RAM-warm `DEMOTE`+`PROMOTE` round-trips for PCIe H2D transfer bandwidth (`pcie_h2d_gbps`, avoiding cold SSD bias), and measures batch sizes `1, 2, 4, 8, 16` to fit `T_agent(n) = a_ipc + b * n`.
-- **Tier plan (`recommend_tier_plan`):** Picks the fastest primary GPU, ranks agent tiers, computes slot budgets and minimum-entry thresholds, and prints recommended CLI flags.
+<details open>
+<summary><b>Linux</b></summary>
+
+- **OS & build tools:** Ubuntu 24.04 / 26.04 (or equivalent), `cmake >= 3.24`, `ninja`, `g++` or `clang++` (C++20), Python 3.11+ (`pytest`, `numpy`, `jinja2` for `serve/server.py` and tests).
+- **AMD GPU (HIP):** Kernel `amdgpu` driver + either system ROCm or AMD TheRock Python wheels (`rocm-sdk`):
+  ```sh
+  python3 -m venv .venv && . .venv/bin/activate
+  pip install pytest numpy jinja2
+  # Optional: TheRock ROCm SDK wheels (no system ROCm install needed)
+  pip install --index-url https://rocm.nightlies.amd.com/v2/gfx110X-all/ rocm[libraries,devel]
+  ```
+- **Intel Arc GPU (SYCL):** Kernel `xe` / `i915` driver + `libze1` (Level Zero loader) + either Intel oneAPI 2026.1 (`icpx`) natively on host OR Docker image `strata-sycl-dev:latest` (mount `--device /dev/dri -v /dev/shm:/dev/shm`).
+- **NVIDIA GPU (CUDA):** NVIDIA driver + CUDA Toolkit 12.8+ / 13.0+.
+
+</details>
+
+<details>
+<summary><b>Windows</b></summary>
+
+- **OS & build tools:** Windows 10/11 x64, Visual Studio 2022 (Desktop development with C++ / MSVC C++20), `cmake >= 3.24`, `ninja`, Python 3.11+ (`pip install pytest numpy jinja2`). Run build commands from a **x64 Native Tools Command Prompt** or PowerShell with `VsDevCmd.bat` loaded.
+- **NVIDIA GPU (CUDA):** NVIDIA Game Ready / Studio driver + CUDA Toolkit 12.8+.
+- **AMD GPU (HIP):** AMD Adrenalin / PRO driver + AMD HIP SDK for Windows (`HIP_PATH` set).
+- **Intel Arc GPU (SYCL):** Intel Arc Graphics driver + Intel oneAPI Base Toolkit 2026.1 (`setvars.bat`).
+- **GPU discovery:** `franken_launch.py` automatically probes `nvidia-smi`, `strata-device.exe --list-devices`, and Windows CIM (`Win32_VideoController`) fallback.
+
+</details>
+
+<details>
+<summary><b>macOS</b></summary>
+
+- **OS & build tools:** macOS 14+ (Apple Silicon recommended), Xcode Command Line Tools (`xcode-select --install`), `cmake >= 3.24`, `ninja`, Python 3.11+:
+  ```sh
+  brew install cmake ninja python
+  python3 -m venv .venv && source .venv/bin/activate
+  pip install pytest numpy jinja2
+  ```
+- **GPU discovery:** `franken_launch.py` discovers Apple Silicon Metal GPUs via `system_profiler SPDisplaysDataType`.
+- **Note on IPC naming:** macOS caps POSIX shared memory names (`PSHMNAMLEN`) at 31 bytes; `franken_ipc` enforces `<= 30`-character shm names automatically.
+
+</details>
+
+## 2. Building Engines, Agents & Boxed Bundles (Linux · Windows · macOS)
+
+*Jump to platform: Linux · Windows · macOS*
+
+<details open>
+<summary><b>Linux</b></summary>
+
+#### A. Main HIP build (`strata` Flash-Next, `strata-q36`, `strata-inkling`, `strata-hy4`, `strata-ling32`, agents, profiler & C++ tests)
+```sh
+ROCM_ROOT="$(rocm-sdk path --root)"   # or /opt/rocm
+export ROCM_PATH="$ROCM_ROOT" HIP_PATH="$ROCM_ROOT"
+export PATH="$ROCM_ROOT/bin:$ROCM_ROOT/llvm/bin:$PATH"
+
+cmake -S engine -B build-hip-franken -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
+  -DCMAKE_PREFIX_PATH="$ROCM_ROOT" \
+  -DCMAKE_HIP_COMPILER="$ROCM_ROOT/llvm/bin/clang++"
+
+cmake --build build-hip-franken --target \
+  strata franken-agent-hip franken-agent-cpu franken-profile \
+  strata-q36 franken-agent-q36-hip franken-agent-q36-cpu \
+  strata-inkling franken-agent-inkling-hip franken-agent-inkling-cpu \
+  strata-hy4 franken-agent-hy4-cpu \
+  strata-ling32 franken-agent-ling32-hip franken-agent-ling32-cpu \
+  franken_ipc_test franken_phase2_test franken_phase3_test \
+  -j"$(nproc)"
+```
+
+#### B. Qwen4-35B-A3B (`q4_lite` + Q4S `.strata`) HIP build
+```sh
+cmake -S engine -B build-hip-q4lite -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_GEOMETRY=q4_lite \
+  -DSTRATA_ENABLE_HIP=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
+  -DCMAKE_PREFIX_PATH="$ROCM_ROOT" \
+  -DCMAKE_HIP_COMPILER="$ROCM_ROOT/llvm/bin/clang++"
+
+cmake --build build-hip-q4lite --target \
+  strata franken-agent-hip franken-agent-cpu franken-profile -j"$(nproc)"
+```
+
+#### C. Intel Arc SYCL AOT build (`bmg-g31` B70, native oneAPI or Docker `strata-sycl-dev:latest`)
+```sh
+# Flash-Next + Q36 SYCL AOT agents
+docker run --rm --device /dev/dri -v "$PWD:/src" -w /src strata-sycl-dev:latest '
+  cmake -S engine/sycl -B build-sycl-franken -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DSTRATA_SYCL_AOT=bmg-g31
+  cmake --build build-sycl-franken --target \
+    strata franken-agent-sycl franken-agent-q36-sycl franken-profile -j$(nproc)
+'
+
+# Qwen4 q4_lite + Q4S SYCL AOT agent
+docker run --rm --device /dev/dri -v "$PWD:/src" -w /src strata-sycl-dev:latest '
+  cmake -S engine/sycl -B build-sycl-q4lite -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx \
+    -DSTRATA_GEOMETRY=q4_lite -DSTRATA_SYCL_AOT=bmg-g31
+  cmake --build build-sycl-q4lite --target strata franken-agent-sycl -j$(nproc)
+'
+
+# Inkling-2-Mini SYCL build (use spir64 if IGC hits SmallVector on AOT)
+docker run --rm --device /dev/dri -v "$PWD:/src" -w /src strata-sycl-dev:latest '
+  cmake -S engine/src/inkling2 -B build-inkling-sycl -G Ninja \
+    -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+    -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF -DSTRATA_ENABLE_SYCL=ON \
+    -DCMAKE_BUILD_TYPE=Release -DSTRATA_SYCL_TARGETS=spir64
+  cmake --build build-inkling-sycl --target \
+    strata-inkling franken-agent-inkling-sycl franken-agent-inkling-cpu -j$(nproc)
+'
+```
+
+#### D. CPU-only tests & self-contained boxed Linux bundle (`package_franken.py`)
+```sh
+# Run all C++ & Python unit tests
+./build-hip-franken/franken_ipc_test
+./build-hip-franken/franken_phase2_test
+./build-hip-franken/franken_phase3_test
+python3 -m pytest -v terminal/tests/terminal/test_franken_launcher.py terminal/tests/terminal/test_franken_router.py
+
+# Stage self-contained bundle (RUNPATH $ORIGIN, verified by binary_deps.py)
+tools/packaging/build_franken_linux.sh
+# Or package already-built build-hip-franken/ and build-sycl-franken/:
+SKIP_BUILD=1 OUT=dist/frankenstrata-linux-x86_64 tools/packaging/build_franken_linux.sh
+env -i PATH=/usr/bin:/bin ./dist/frankenstrata-linux-x86_64/franken-strata --plan
+```
+
+</details>
+
+<details>
+<summary><b>Windows (PowerShell)</b></summary>
+
+#### A. CPU-only IPC / controller / conformance build (verified in CI on `windows-latest`)
+```powershell
+cmake -S engine -B build-win-cpu -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF
+
+cmake --build build-win-cpu --target `
+  franken_ipc_test franken_phase2_test franken_phase3_test franken-agent-cpu
+
+.\build-win-cpu\franken_ipc_test.exe
+.\build-win-cpu\franken_phase2_test.exe
+.\build-win-cpu\franken_phase3_test.exe
+python -m pytest -v terminal\tests\terminal\test_franken_launcher.py terminal\tests\terminal\test_franken_router.py
+```
+
+#### B. GPU builds (CUDA / HIP / SYCL)
+```powershell
+# NVIDIA CUDA primary + agents (Flash-Next; add -DSTRATA_GEOMETRY=q4_lite for Qwen4)
+cmake -S engine -B build-win-cuda -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON
+cmake --build build-win-cuda --target `
+  strata franken-agent-cuda franken-agent-cpu franken-profile `
+  strata-q36 franken-agent-q36-cuda strata-inkling strata-hy4 strata-ling32
+
+# Intel Arc SYCL agent (from Intel oneAPI command prompt)
+cmake -S engine\sycl -B build-win-sycl -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icx -DSTRATA_SYCL_AOT=bmg-g31
+cmake --build build-win-sycl --target strata franken-agent-sycl franken-agent-q36-sycl
+```
+
+*Note: Windows C++ IPC, Phase 2/3 tests, and launcher/router tests run in CI on `windows-latest`; multi-vendor GPU inference on Windows has not yet been hardware-benchmarked.*
+
+</details>
+
+<details>
+<summary><b>macOS (zsh / bash)</b></summary>
 
 ```sh
+# CPU-only IPC / controller / conformance build (verified in CI on macos-latest)
+cmake -S engine -B build-mac-cpu -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF
+
+cmake --build build-mac-cpu --target \
+  franken_ipc_test franken_phase2_test franken_phase3_test franken-agent-cpu
+
+./build-mac-cpu/franken_ipc_test
+./build-mac-cpu/franken_phase2_test
+./build-mac-cpu/franken_phase3_test
+python3 -m pytest -v terminal/tests/terminal/test_franken_launcher.py terminal/tests/terminal/test_franken_router.py
+```
+
+*Note: macOS C++ IPC, Phase 2/3 tests, and launcher/router tests run in CI on `macos-latest`. Apple Metal builds follow [docs/MAC.md](docs/MAC.md); cross-process multi-GPU Metal tiering has not yet been hardware-benchmarked.*
+
+</details>
+
+## 3. Hardware Profiling, Dynamic Controller & Elastic KV Cascade
+
+### Optional Hardware Profiler (`franken-profile`)
+
+`franken-profile` measures your machine once and writes `franken-hw-profile.json`:
+
+- **Host CPU/RAM:** Benchmarks `strata_kernels_cpu` over a cold-DRAM working set larger than L3 cache (`>= 128 MiB`, 65+ distinct expert blobs) across batch sizes `1, 2, 4, 8`. Without `--pack`, falls back to AVX-2-safe synthetic native IQ blobs.
+- **Foreign agents:** Connects over shared memory, warms kernels during `OPEN`, times 16 RAM-warm `DEMOTE`+`PROMOTE` round-trips for PCIe H2D bandwidth (`pcie_h2d_gbps`), and fits `T_agent(n) = a_ipc + b * n`.
+- **Tier plan (`recommend_tier_plan`):** Picks the fastest primary GPU, ranks agent tiers, computes slot budgets and minimum-entry thresholds, and prints recommended flags.
+
+```sh
+# Linux / macOS (on Windows use .\build-win-cuda\franken-profile.exe)
 ./build-hip-franken/franken-profile \
-  --pack /work/Strata-data/packs/coder-iq1_m \
-  --native /work/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf \
+  --pack /path/to/Strata-data/packs/unsloth-ud-iq4_xs \
+  --native /path/to/Strata-data/models/unsloth-UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf \
   --agent /franken_prof0 \
   --out franken-hw-profile.json
 ```
 
-## Dynamic Multi-Tier Controller (`TierController`)
+### Dynamic Multi-Tier Controller (`TierController`)
 
 Active whenever `--franken-agent` is set:
 
-- **Fast path (per layer, `--franken-cost-model on|off`):** Continuously fits per-agent `T_agent(n)` and `T_cpu(n)` by exponentially weighted least squares keyed on distinct experts (seeded from `--franken-profile` when supplied). Both GPU agents warm every resident `(gu_type, d_type)` layer format across 1..3 rows during `OPEN` before posting `OPEN_ACK`, and `LinearLatencyModel::observe()` rejects unseeded warmup spikes and Huber-clamps transient `>3×` outliers (`<3` consecutive) so a one-time stall cannot poison `a_ipc`. If routing a small miss count to an agent would increase `max(T_primary, T_agent, T_cpu)` relative to absorbing it on CPU, those entries stay on CPU for that layer; gated agents are probed once every 16 gated rounds to recover quickly.
+- **Fast path (per layer, `--franken-cost-model on|off`):** Fits per-agent `T_agent(n)` and `T_cpu(n)` via exponentially weighted least squares keyed on distinct experts (seeded from `--franken-profile`). Agents warm every resident format during `OPEN`, and `LinearLatencyModel::observe()` Huber-clamps transient `>3×` spikes. If routing a tiny miss count to an agent would increase `max(T_primary, T_agent, T_cpu)`, those entries run on CPU for that layer (with a probe every 16 gated rounds).
 - **Slow path (every `--adapt-every` rounds, `--franken-adapt-swaps N`):**
-  - Deduplicates immediately with `DEMOTE` whenever the primary adopts an expert held by an agent.
-  - Cascades primary-evicted experts into Tier 1..N agents when they beat the agent's coldest resident experts.
-  - Promotes hot CPU misses into agent VRAM when both hysteresis and the economic move-cost break-even gate hold: `(h_in - h_out) * H_eff * (w_src - w_m) > kappa * C_move_ms`.
-  - Runs `PROMOTE` reads and H2D copies asynchronously on a background refill worker and separate copy queue (Level Zero copy engine queue group 1 on Intel Battlemage; non-blocking refill stream on HIP/CUDA), publishing `PROMOTE_ACK` only after the copy completes so compute rounds never stall.
+  - Immediately sends `DEMOTE` if the primary adopts an expert held by an agent (strict disjointness).
+  - Cascades primary-evicted experts into Tier 1..N agents when warmer than the agent's coldest slot.
+  - Promotes hot CPU misses into agent VRAM only when both hysteresis and the economic break-even gate hold: `(h_in - h_out) * H_eff * (w_src - w_m) > kappa * C_move_ms`.
+  - Runs `PROMOTE` reads and H2D transfers asynchronously on a background worker + separate copy queue (Level Zero copy engine on Intel Battlemage; non-blocking refill stream on HIP/CUDA).
 
-## Quick Start
+### KV-Aware Budgeting & Elastic KV → Agent Cascade
 
-### Unified launcher (`franken-strata` / `strata franken`)
+When running long contexts (for example Qwen4-35B-A3B up to 1M tokens with `--kv-grow` / elastic KV), growing the KV cache evicts cold Tier-0 experts out of primary VRAM. In `engine/src/program/generate.cpp`, every expert evicted by `KvElastic` / elastic KV growth is forwarded directly into `TierController::on_kv_evict(...)`, which queues an asynchronous `PROMOTE` into free or colder Agent GPU VRAM instead of dropping the expert all the way to host RAM/SSD. Disjoint residency invariants (`Primary ∩ Agent == ∅`) are preserved automatically and covered by `test_elastic_kv_eviction_cascade` in `franken_phase2_test`.
 
-Inspect discovered GPUs and the planned tiers:
+## 4. Running: CLI, Single-Model Server & Multi-Model Router (Linux · Windows · macOS)
+
+### 4.1 CLI Generation & Single-Model Pooled Server (`strata franken` / `strata franken serve`)
+
+Pass `--engine auto|flash-next|q4-lite|ling32|inkling|q36|hy4` to select the engine family explicitly (or let `auto` detect from model path/flags).
+
+*Jump to platform: Linux · Windows · macOS*
+
+<details open>
+<summary><b>Linux</b></summary>
 
 ```sh
-python3 franken/launcher/franken_launch.py --plan
-# or through the Strata terminal CLI:
+# 1. Inspect detected GPUs and planned tiers (changes nothing)
 python3 terminal/strata.py franken --plan
-```
 
-Run mixed-hardware generation (auto-discovers AMD + Intel GPUs, spawns and supervises agents, and guarantees process-group and `/dev/shm` cleanup on exit):
-
-```sh
-python3 franken/launcher/franken_launch.py --profile -- \
-  --pack /work/Strata-data/packs/coder-iq1_m \
-  --native /work/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf \
-  --mtp /work/Strata-data/mtp/rt \
+# 2. One-shot mixed-GPU CLI generation (auto-supervises agents and cleans /dev/shm on exit)
+python3 terminal/strata.py franken --profile --engine flash-next -- \
+  --pack /path/to/Strata-data/packs/coder-iq1_m \
+  --native /path/to/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf \
+  --mtp /path/to/Strata-data/mtp/rt \
   --expert-profile terminal/data/expert-profile-coder-2026-11-04.bin \
-  --expert-cache auto --prefill 512 \
-  --spec 4 --spec-min-p 0.5 --max-context 8192 \
+  --expert-cache auto --prefill 512 --spec 4 --spec-min-p 0.5 --max-context 8192 \
   --tokens-file engine/sycl/tools/data/prompt_deadlock_2744.tok --max-new 64
-```
+# Pass --docker-sycl if Intel Level-Zero runs inside strata-sycl-dev:latest.
 
-Pass `--docker-sycl` if your host does not have a native Intel Level-Zero ICD and you want the launcher to run `franken-agent-sycl` inside `strata-sycl-dev:latest`.
-
-### Boxed Self-Contained Linux Bundle
-
-Build and stage a standalone directory containing `hip/` (TheRock ROCm runtime libs), `sycl/` (oneAPI SYCL + Level-Zero UR runtime libs), `bin/` (`franken-agent-cpu`, `franken-profile`), `launcher/`, `franken-strata`, and `BUILD.json`:
-
-```sh
-tools/packaging/build_franken_linux.sh
-# or package existing build-hip-franken/ and build-sycl-franken/:
-SKIP_BUILD=1 OUT=dist/frankenstrata-linux-x86_64 tools/packaging/build_franken_linux.sh
-```
-
-Every ELF binary and bundled `.so` carries `RUNPATH $ORIGIN` and passes `tools/packaging/binary_deps.py`. End users only need standard Linux kernel GPU drivers (`amdgpu` + Intel `xe`/`i915` + `libze1`); no ROCm install and no Intel oneAPI SDK install are required.
-
-```sh
-env -i PATH=/usr/bin:/bin ./dist/frankenstrata-linux-x86_64/franken-strata --plan
-```
-
-### Serving as a Local OpenAI / Anthropic API (`strata franken serve`)
-
-Run `strata franken serve` (alias for `franken_launch.py --serve-http` and `franken-strata serve`) to start Strata's HTTP API server (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`) backed by mixed-vendor GPU agents. `franken_launch.py` keeps `stdout` strictly protocol-clean in pass-through `--serve` mode, auto-resolves `<pack>/tokenizer`, forwards signals cleanly, and removes temporary config files, agent containers, and `/dev/shm` segments on exit:
-
-```sh
+# 3. Single pooled model over OpenAI + Anthropic HTTP API
 python3 terminal/strata.py franken serve \
   --host 127.0.0.1 --port 8080 \
   --model-name qwen3.8-flash-next-ud-iq4_xs \
@@ -96,23 +302,186 @@ python3 terminal/strata.py franken serve \
   -- \
   --pack /path/to/Strata-data/packs/unsloth-ud-iq4_xs \
   --native /path/to/Strata-data/models/unsloth-UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf \
-  --expert-cache auto \
-  --expert-profile terminal/data/expert-profile.bin \
-  --resident-budget-gib 43 \
-  --mtp /path/to/Strata-data/mtp/rt \
-  --spec 4 --spec-min-p 0.5 \
-  --max-context 32768 --kv int8 --prefill 512
+  --expert-cache auto --expert-profile terminal/data/expert-profile.bin \
+  --resident-budget-gib 43 --mtp /path/to/Strata-data/mtp/rt \
+  --spec 4 --spec-min-p 0.5 --max-context 32768 --kv int8 --prefill 512
 ```
 
-Options before `--`: `--host` (default `127.0.0.1`), `--port` (default `8080`), `--model-name` (default: pack folder name), `--api-key` / `--no-api-key`, `--tokenizer`, `--log-file`, and `--config-out`.
+</details>
 
-- **GitHub Copilot App (Custom OpenAI Provider):** Base URL `http://127.0.0.1:8080/v1`, Model ID `qwen3.8-flash-next-ud-iq4_xs`, API key `local` (or the `--api-key` value you passed).
+<details>
+<summary><b>Windows (PowerShell)</b></summary>
+
+```powershell
+# 1. Inspect detected GPUs and planned tiers
+python terminal\strata.py franken --plan
+
+# 2. One-shot mixed-GPU CLI generation
+python terminal\strata.py franken --engine q4-lite -- `
+  --native C:\Strata-data\models\qwen4\Qwen4-35B-A3B.gguf `
+  --expert-cache auto --max-context 8192 --tokens "1,2,3" --max-new 64
+
+# 3. Single pooled model over OpenAI + Anthropic HTTP API
+python terminal\strata.py franken serve `
+  --host 127.0.0.1 --port 8080 `
+  --model-name qwen3.8-flash-next `
+  --hw-profile C:\Strata-data\franken-hw-profile.json `
+  --cost-model on `
+  -- `
+  --pack C:\Strata-data\packs\unsloth-ud-iq4_xs `
+  --native C:\Strata-data\models\unsloth-UD-IQ4_XS\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf `
+  --expert-cache auto --max-context 32768 --kv int8 --prefill 512
+```
+
+</details>
+
+<details>
+<summary><b>macOS (zsh / bash)</b></summary>
+
+```sh
+# Inspect detected Apple Metal devices
+python3 terminal/strata.py franken --plan
+
+# Serve a model via the unified launcher
+python3 terminal/strata.py franken serve \
+  --host 127.0.0.1 --port 8080 \
+  --model-name qwen4-35b-a3b \
+  -- \
+  --native ~/Strata-data/models/qwen4/Qwen4-35B-A3B.gguf \
+  --max-context 16384
+```
+
+</details>
+
+### 4.2 Concurrent Multi-Vendor Router (`strata franken serve-multi`)
+
+`strata franken serve-multi` supervises `N` independent child servers (each on an internal loopback port) behind a single multi-threaded OpenAI + Anthropic HTTP server (`ThreadingHTTPServer`).
+
+- **Disjoint GPUs run concurrently:** Requests to `hip:0` and `sycl:0` execute in parallel with zero GPU blocking.
+- **Overlapping GPUs auto-swap cleanly:** Each model declares its `gpus` list (e.g. `["hip:0"]`, `["sycl:0"]`, or `["hip:0", "sycl:0"]` for a pooled FrankenStrata model). Requesting or loading a model whose `gpus` overlap an active model drains in-flight requests (up to `--swap-timeout`), unloads the conflicting model(s), starts the target, and cleans up all child processes, agents, and `/dev/shm` segments on `SIGINT`/`SIGTERM`.
+- **Unified API & Control Endpoints:**
+  - `GET /v1/models` — merged list of all configured models with `gpus`, `loaded`, `state`, and `busy` fields.
+  - `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages` — inspects `"model"`, ensures it is loaded, and streams zero-buffering SSE pass-through (with client-disconnect propagation).
+  - `GET /health` and `GET /v1/status` — aggregated router + per-model status JSON.
+  - `POST /v1/models/{id}/load` and `POST /v1/models/{id}/unload` — explicit one-click model load/unload.
+  - `GET /` — self-contained HTML/JS status & model-management dashboard (zero external CDN dependencies) with live status polling, Load/Unload buttons, and direct `/proxy/{id}/` links to each loaded model's Strata web chat UI.
+
+#### Example `franken-models.json`
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "swap_timeout_s": 30,
+  "models": [
+    {
+      "id": "inkling-2-mini-hip",
+      "name": "Inkling-2-Mini SQv2-20 (RX 7900 XTX)",
+      "gpus": ["hip:0"],
+      "backend": "hip",
+      "preload": true,
+      "startup_timeout_s": 120,
+      "command": [
+        "python3", "terminal/serve/server.py",
+        "--engine", "strata",
+        "--config", "/path/to/inkling_hip.json",
+        "--host", "127.0.0.1", "--port", "{port}", "--no-api-key"
+      ]
+    },
+    {
+      "id": "qwen4-ultra-sycl",
+      "name": "Qwen4-35B-A3B Ultra (Arc Pro B70)",
+      "gpus": ["sycl:0"],
+      "backend": "sycl",
+      "preload": true,
+      "startup_timeout_s": 180,
+      "command": [
+        "python3", "terminal/serve/server.py",
+        "--engine", "strata",
+        "--config", "/path/to/qwen4_sycl.json",
+        "--host", "127.0.0.1", "--port", "{port}", "--no-api-key"
+      ]
+    },
+    {
+      "id": "flash-next-pooled",
+      "name": "Qwen3.8-Flash-Next UD-IQ4_XS (Pooled 7900 XTX + B70)",
+      "gpus": ["hip:0", "sycl:0"],
+      "backend": "hip+sycl",
+      "preload": false,
+      "startup_timeout_s": 240,
+      "command": [
+        "python3", "terminal/strata.py", "franken", "serve",
+        "--host", "127.0.0.1", "--port", "{port}",
+        "--model-name", "flash-next-pooled",
+        "--hw-profile", "/path/to/franken-hw-profile-ud-iq4xs.json",
+        "--cost-model", "on", "--no-api-key",
+        "--",
+        "--pack", "/path/to/packs/unsloth-ud-iq4_xs",
+        "--native", "/path/to/models/unsloth-UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf",
+        "--expert-cache", "auto", "--max-context", "32768", "--kv", "int8"
+      ]
+    }
+  ]
+}
+```
+
+#### Launch `serve-multi`
+
+*Jump to platform: Linux · Windows · macOS*
+
+<details open>
+<summary><b>Linux</b></summary>
+
+```sh
+python3 terminal/strata.py franken serve-multi \
+  --config franken-models.json --host 127.0.0.1 --port 8080
+
+# Open dashboard in browser: http://127.0.0.1:8080/
+# Control API examples:
+curl -s http://127.0.0.1:8080/v1/models
+curl -s -X POST http://127.0.0.1:8080/v1/models/flash-next-pooled/load
+curl -s -X POST http://127.0.0.1:8080/v1/models/flash-next-pooled/unload
+```
+
+</details>
+
+<details>
+<summary><b>Windows (PowerShell)</b></summary>
+
+```powershell
+python terminal\strata.py franken serve-multi `
+  --config C:\Strata-data\franken-models.json --host 127.0.0.1 --port 8080
+
+# Dashboard: http://127.0.0.1:8080/
+Invoke-RestMethod http://127.0.0.1:8080/v1/models
+Invoke-RestMethod -Method Post http://127.0.0.1:8080/v1/models/flash-next-pooled/load
+Invoke-RestMethod -Method Post http://127.0.0.1:8080/v1/models/flash-next-pooled/unload
+```
+
+</details>
+
+<details>
+<summary><b>macOS (zsh / bash)</b></summary>
+
+```sh
+python3 terminal/strata.py franken serve-multi \
+  --config ~/Strata-data/franken-models.json --host 127.0.0.1 --port 8080
+
+# Dashboard: http://127.0.0.1:8080/
+curl -s http://127.0.0.1:8080/v1/models
+```
+
+</details>
+
+### 4.3 Connecting Clients (Copilot App, Claude Code, OpenCode)
+
+- **GitHub Copilot App (Custom OpenAI Provider / BYOK):** Base URL `http://127.0.0.1:8080/v1`, Model ID `<id from GET /v1/models>` (e.g. `inkling-2-mini-hip`, `qwen4-ultra-sycl`, or `flash-next-pooled`), API key `local` (or your `--api-key`).
 - **Claude Code:** `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` and `ANTHROPIC_API_KEY=local` (or your `--api-key`).
-- **OpenCode / OpenAI clients:** `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` and model `qwen3.8-flash-next-ud-iq4_xs`.
+- **OpenCode / OpenAI SDKs:** `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` and `model: <id>`.
 
 ### Opt-in `serve` Integration (Manual Config JSON)
 
-Add a `"franken"` block to a Strata run config JSON to supervise mixed-vendor agents under `terminal/serve/server.py`:
+Add a `"franken"` block to a single-model Strata run config JSON to supervise mixed-vendor agents directly under `terminal/serve/server.py`:
 
 ```json
 {
@@ -128,7 +497,7 @@ Add a `"franken"` block to a Strata run config JSON to supervise mixed-vendor ag
 }
 ```
 
-## Measured Results
+## 5. Measured Results
 
 Measured on one rig: **AMD Ryzen 9 5900XT (16C/32T, 64 GB DDR4-3200)**, **AMD RX 7900 XTX 24 GB (`gfx1100`, PCIe Gen4 x8)**, and **Intel Arc Pro B70 32 GB (`bmg-g31`, PCIe Gen3 x8)** on Ubuntu 26.04. Common protocol: greedy (`--temperature 0`), `--spec 4 --spec-min-p 0.5 --max-context 8192 --prefill 512`, `engine/sycl/tools/data/prompt_deadlock_2744.tok` (2,743 prompt tokens), 64 generated tokens, MTP drafter.
 
@@ -200,18 +569,28 @@ Key takeaways on `v0.2.22` (`0.1.69`):
 - **Mid-generation `SIGKILL` drill (Phase 1–2):** killing `franken-agent-sycl` mid-generation triggered `3` salvages → `Dead` transition, seamless host CPU fallback, **0 hangs**, **0 NaNs**, and **64/64 exact token parity**.
 - **CPU conformance & bare-host boxed bundle (`p128.tok`):** `HIP + franken-agent-cpu` matched **64/64** tokens; the `v0.2.22` boxed bundle (**784 MiB** total, `strata 0.1.69`, `env -i`, no Docker, no system ROCm or oneAPI) passed `tools/packaging/binary_deps.py` on `hip/`, `sycl/`, and `bin/` and drove all four `v0.2.22` mixed benchmarks directly on bare host with zero `/dev/shm` leaks.
 
-## What Was Tested vs Not Tested
+### Live Qwen4-35B-A3B Ultra (`.strata` Q4S) & Concurrent Dual-Card `serve-multi` (`v0.2.31` / Engine `0.1.80`)
+
+Measured on the same **Ryzen 9 5900XT + AMD RX 7900 XTX 24 GB (`hip:0`) + Intel Arc Pro B70 32 GB (`sycl:0`)** rig:
+
+- **Qwen4-35B-A3B Ultra `.strata` (27 GB, Q4S) pooled across 7900 XTX HIP + B70 SYCL:** Solo 7900 XTX `17.50 tok/s` → Mixed 7900 XTX + B70 **`25.24 tok/s`** (**+44.2%**), **16/16 exact token parity**, `337/337` rounds, `192/192` async promotes, `0` salvages.
+- **`strata-ling32` fixture parity (`Ling-3.2-Air` format):** HIP primary + CPU agent matched **12/12 exact** tokens.
+- **Live concurrent dual-card `strata franken serve-multi` (`Inkling-2-Mini-SQv2-20.strata`, 19 GB, port `18080`):**
+  - `inkling-2-mini-hip` on RX 7900 XTX (`hip:0`): `1.10 s` for 98 completion tokens (`~89 tok/s`).
+  - `inkling-2-mini-sycl` on Arc Pro B70 (`sycl:0`): `1.64 s` for 98 completion tokens (`~60 tok/s`).
+  - **Simultaneous wall time:** **`1.64 s`** (`== max(1.10, 1.64)`, vs `2.74 s` serial sum) — zero cross-GPU serialization. Verified `GET /` dashboard, `GET /v1/models`, zero-buffering SSE pass-through (22 data events + `[DONE]`), `POST /v1/models/{id}/unload`, and clean `SIGTERM` teardown (`rc=0`, 0 leftover processes, 0 `/dev/shm/franken*` files).
+
+## 6. What Was Tested vs Not Tested
 
 - **Tested:**
-  - C++ Release unit tests on `v0.2.23` (`0.1.70`): `franken_ipc_test` (5/5), `franken_phase2_test` (6/6, including `test_cost_model_cold_start_spike_resilience`), `franken_phase3_test` (3/3), and `franken-profile --help` + no-`--pack` run on Zen 3 AVX-2.
-  - Python launcher unit tests: `pytest terminal/tests/terminal/test_franken_launcher.py` (8/8, including `serve` alias, stdout-clean `--serve` pass-through, `--serve-http` config/command assembly, and agent-only profile primary selection) and `terminal/strata.py franken --plan`.
-  - Live HTTP API smoke test via `strata franken serve` on RX 7900 XTX + Arc Pro B70 with `UD-IQ4_XS` (`32,768` context, `int8` KV): verified `GET /v1/models`, `POST /v1/chat/completions` (non-streaming `53.2 tok/s` and streaming SSE `44.3 tok/s`), and `POST /v1/responses` (`49.8 tok/s`), with B70 SYCL agent serving `4,992/4,992` rounds (`69,305` entries, `224` async promotes, `0.176 ms` avg compute) and clean `SIGTERM` teardown leaving 0 containers and 0 `/dev/shm/franken*` files.
-  - Boxed Linux bundle (`tools/packaging/package_franken.py`): `tools/packaging/binary_deps.py` ELF closure on `hip/`, `sycl/`, `bin/`, `env -i` launch check (`strata 0.1.69`), and bare-host SYCL agent execution across all four `v0.2.22` mixed runs.
-  - Real hardware runs on RX 7900 XTX (HIP) + Arc Pro B70 (SYCL) + Ryzen 9 5900XT (CPU) with both **`Qwen3.8-Flash-Next UD-IQ4_XS` (`v0.2.23`, 55.43 GiB, 24,576 experts, no VRAM caps)** (Solo XTX, Solo B70, Mixed XTX+B70 static & dynamic CM-on, Reverse B70+XTX static & dynamic CM-on, `franken-profile`) and **`Qwen3.8-Flash-Next Coder IQ1_M` (`v0.2.22`, 12,288 experts)** (auto + cap 5,000, forward & reverse, Phase 0 SYCL spike, CPU conformance, and mid-generation `SIGKILL` drill).
+  - Multi-OS GitHub Actions CI (`.github/workflows/franken-ci.yml`): compiles and runs `franken_ipc_test` (6/6, incl. `test_single_file_pack_identity`), `franken_phase2_test` (7/7, incl. `test_elastic_kv_eviction_cascade`), `franken_phase3_test` (3/3), and `pytest` (`test_franken_launcher.py` + `test_franken_router.py`, 15/15) on **`ubuntu-latest`**, **`windows-latest`**, and **`macos-latest`**.
+  - HIP (`gfx1100`) & SYCL (`bmg-g31` / `spir64`) builds verified for `strata` (`flash_next` & `q4_lite`), `strata-ling32`, `strata-inkling`, `strata-q36`, `strata-hy4`, `franken-profile`, and all `franken-agent-*` binaries.
+  - Live HTTP API smoke test via `strata franken serve` (`UD-IQ4_XS`, 32k context) and live concurrent dual-card `strata franken serve-multi` (`Inkling-2-Mini-SQv2-20.strata` on 7900 XTX + B70 simultaneously).
+  - Live mixed-GPU inference on RX 7900 XTX + Arc Pro B70 for `Qwen3.8-Flash-Next UD-IQ4_XS`, `Coder IQ1_M`, and `Qwen4-35B-A3B Ultra.strata`, plus mid-generation `SIGKILL` drill and boxed Linux bundle (`binary_deps.py` + `env -i`).
 - **Not tested:**
-  - `franken-agent-cuda` on NVIDIA hardware (compiles under `STRATA_ENABLE_CUDA`; this rig has no NVIDIA GPU).
-  - Canonical `s2` packs and `Qwen3.6-35B-A3B` end-to-end mixed-GPU runs.
-  - Windows and macOS (the POSIX `/dev/shm` + Linux futex IPC layer is Linux-only).
+  - NVIDIA CUDA GPU hardware (`franken-agent-cuda` compiles in CI `CUDA 12.9` / `CUDA 13.0` jobs; this rig has no NVIDIA GPU).
+  - Windows and macOS live GPU inference (C++ IPC, Phase 2/3 tests, and Python launcher/router tests pass on `windows-latest` and `macos-latest` in CI, but live multi-GPU hardware runs were only performed on Linux).
+  - End-to-end live mixed-GPU runs on `strata-q36`, `strata-hy4`, full 104B `Ling-3.2-Air`, and canonical `s2` packs.
 
 ## Files & Design
 

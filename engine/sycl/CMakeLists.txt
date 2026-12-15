@@ -549,6 +549,12 @@ target_link_libraries(franken-agent-spike PRIVATE strata_engine strata_kernels s
 add_executable(franken-agent-sycl ${FRANKEN_ROOT}/franken/agent/franken_agent_sycl.cpp
                                   ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp)
 target_link_libraries(franken-agent-sycl PRIVATE franken_ipc strata_engine strata_kernels strata_kernels_cpu)
+if(STRATA_NATIVE_EXPERTS)
+  add_executable(franken-agent-q36-sycl ${FRANKEN_ROOT}/franken/agent/franken_agent_q36.cpp
+                                        ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp)
+  target_compile_definitions(franken-agent-q36-sycl PRIVATE Q36_AGENT_SYCL=1)
+  target_link_libraries(franken-agent-q36-sycl PRIVATE franken_ipc strata_kernels strata_kernels_cpu strata_core)
+endif()
 add_executable(franken-profile ${FRANKEN_ROOT}/franken/profiler/franken_profile.cpp)
 target_link_libraries(franken-profile PRIVATE franken_ipc strata_kernels_cpu)
 

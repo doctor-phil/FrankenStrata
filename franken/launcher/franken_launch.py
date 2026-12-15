@@ -599,16 +599,23 @@ def _therock_env(repo_root: Path) -> dict[str, str]:
 
 
 def detect_engine_family(engine: str, passthrough: Sequence[str]) -> str:
-    """Resolves --engine auto|flash-next|q4-lite|ling32 into a concrete engine family."""
+    """Resolves --engine auto|flash-next|q4-lite|ling32|inkling|q36|hy4 into a concrete engine family."""
     e = (engine or "auto").strip().lower()
-    if e in ("flash-next", "q4-lite", "ling32"):
+    if e in ("flash-next", "q4-lite", "ling32", "inkling", "q36", "hy4"):
         return e
-    model_arg = _extract_flag(passthrough, "--model") or ""
+    model_arg = _extract_flag(passthrough, "--model") or _extract_flag(passthrough, "--native") or ""
     pack_arg = _extract_flag(passthrough, "--pack") or ""
-    if model_arg.lower().endswith(".strata") and not pack_arg:
-        if "ling" in model_arg.lower():
+    low = model_arg.lower()
+    if low.endswith(".strata") and not pack_arg:
+        if "ling" in low:
             return "ling32"
+        if "inkling" in low:
+            return "inkling"
+        if "hy4" in low:
+            return "hy4"
         return "q4-lite"
+    if ("qwen3.6" in low or "qwen36" in low or "ornith" in low) and not pack_arg:
+        return "q36"
     if _extract_flag(passthrough, "--ple-gguf") or _extract_flag(passthrough, "--strata-experts"):
         return "q4-lite"
     return "flash-next"
@@ -644,6 +651,19 @@ def resolve_binary(
             repo_root / "build-ling32-sycl",
             repo_root / "build-ling32-cuda",
             repo_root / "build-ling32",
+        ])
+    elif engine == "inkling":
+        search_dirs.extend([
+            repo_root / "build-inkling-hip",
+            repo_root / "build-inkling-sycl",
+            repo_root / "build-inkling-cuda",
+            repo_root / "build-hip-franken" / "src" / "inkling2",
+        ])
+    elif engine == "hy4":
+        search_dirs.extend([
+            repo_root / "build-hy4-hip",
+            repo_root / "build-hy4-sycl",
+            repo_root / "build-hy4-cuda",
         ])
     search_dirs.extend([
         repo_root / "build-hip-franken",
@@ -682,7 +702,11 @@ def build_agent_command(
     """Builds the argv, env, and is_docker flag for one agent subprocess."""
     is_win = _is_windows(platform_override)
     is_mac = _is_macos(platform_override)
-    base_exe = f"franken-agent-ling32-{spec.vendor}" if engine == "ling32" else f"franken-agent-{spec.vendor}"
+    single_file_engines = ("ling32", "inkling", "q36", "hy4")
+    if engine in single_file_engines:
+        base_exe = f"franken-agent-{engine}-{spec.vendor}"
+    else:
+        base_exe = f"franken-agent-{spec.vendor}"
     exe_name = _exe_name(base_exe, platform_override)
     binary = spec.binary
     env = dict(spec.env) if spec.env else {}
@@ -709,7 +733,7 @@ def build_agent_command(
             if not has_sycl_rt:
                 use_docker = True
 
-    if engine == "ling32":
+    if engine in single_file_engines:
         agent_args = ["--shm", spec.shm_name, "--model", pack_dir, "--wait-ms", str(wait_ms)]
     else:
         agent_args = ["--shm", spec.shm_name, "--pack", pack_dir, "--wait-ms", str(wait_ms)]
@@ -1191,7 +1215,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     ap.add_argument("--bundle-dir", type=Path, default=None, help="Boxed FrankenStrata bundle directory")
-    ap.add_argument("--engine", choices=("auto", "flash-next", "q4-lite", "ling32"), default="auto",
+    ap.add_argument("--engine", choices=("auto", "flash-next", "q4-lite", "ling32", "inkling", "q36", "hy4"), default="auto",
                     help="Target Strata engine family (default: auto)")
     ap.add_argument("--primary-bin", type=Path, default=None, help="Override path to primary engine executable")
     ap.add_argument("--primary-vendor", choices=("hip", "cuda", "sycl", "metal"), default=None,
@@ -1237,8 +1261,13 @@ def _extract_flag(argv: Sequence[str], flag: str) -> str | None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_in = list(sys.argv[1:] if argv is None else argv)
+    if raw_in and raw_in[0] == "serve-multi":
+        from franken.launcher.franken_router import main as router_main
+        return router_main(raw_in[1:])
+
     ap = build_arg_parser()
-    raw_argv = normalize_cli_argv(sys.argv[1:] if argv is None else argv)
+    raw_argv = normalize_cli_argv(raw_in)
     ns, passthrough = ap.parse_known_args(raw_argv)
     passthrough = _strip_separator(passthrough)
 
@@ -1303,8 +1332,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     pack_dir = _extract_flag(passthrough, "--pack")
-    if not pack_dir and engine_family == "ling32":
-        pack_dir = _extract_flag(passthrough, "--model")
+    if not pack_dir and engine_family in ("ling32", "inkling", "q36", "hy4"):
+        pack_dir = _extract_flag(passthrough, "--model") or _extract_flag(passthrough, "--native")
     native_gguf = _extract_flag(passthrough, "--native")
 
     if (ns.reprofile or ns.profile or ns.profile_only) and (ns.reprofile or not ns.hw_profile.is_file()):
@@ -1331,7 +1360,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         return run_serve_http(ns, plan, passthrough, pack_dir=pack_dir)
 
-    primary_exe_name = "strata-ling32" if engine_family == "ling32" else "strata"
+    primary_map = {
+        "ling32": "strata-ling32",
+        "inkling": "strata-inkling",
+        "q36": "strata-q36",
+        "hy4": "strata-hy4",
+    }
+    primary_exe_name = primary_map.get(engine_family, "strata")
     primary_bin = ns.primary_bin
     primary_env = dict(os.environ)
     if primary_bin is None:

@@ -1191,6 +1191,17 @@ int main(int argc, char** argv) {
             cfg.bopts.ram_experts_gb = std::atof(next().c_str());
         } else if (a == "--ssd-experts") {
             cfg.bopts.ssd_experts = true;
+        } else if (a == "--franken-agent") {
+            cfg.bopts.franken_agents.push_back(next());
+        } else if (a == "--franken-profile") {
+            cfg.bopts.franken_profile = next();
+        } else if (a == "--franken-cost-model") {
+            const std::string v = next();
+            cfg.bopts.franken_cost_model = (v != "off" && v != "0" && v != "false");
+        } else if (a == "--franken-adapt-swaps") {
+            cfg.bopts.franken_adapt_swaps = std::atoi(next().c_str());
+        } else if (a == "--franken-deadline-ms") {
+            cfg.bopts.franken_deadline_ms = std::atof(next().c_str());
         } else if (a == "--vram-reserve-mib") {
             cfg.bopts.vram_reserve_mib = std::atoi(next().c_str());
         } else if (a == "--cpu-threads") {

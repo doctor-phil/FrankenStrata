@@ -53,6 +53,31 @@ endif()
 target_compile_options(strata-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
 target_link_libraries(strata-hy4 PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt Threads::Threads ${_hy4_zstd_target})
 
+get_filename_component(_hy4_repo_root "${engine_root}/.." ABSOLUTE)
+if(EXISTS "${_hy4_repo_root}/franken/wire/franken_ipc.cpp")
+  if(NOT TARGET franken_ipc)
+    add_library(franken_ipc STATIC
+      ${_hy4_repo_root}/franken/wire/franken_ipc.cpp
+      ${_hy4_repo_root}/franken/profiler/hw_profile.cpp
+      ${_hy4_repo_root}/franken/primary/agent_tier.cpp
+      ${_hy4_repo_root}/franken/control/tier_controller.cpp)
+    target_include_directories(franken_ipc PUBLIC ${_hy4_repo_root} "${engine_root}/include")
+    target_link_libraries(franken_ipc PUBLIC Threads::Threads)
+    if(UNIX AND NOT APPLE)
+      target_link_libraries(franken_ipc PUBLIC rt)
+    endif()
+  endif()
+  target_link_libraries(strata-hy4 PRIVATE franken_ipc)
+  target_compile_definitions(strata-hy4 PRIVATE STRATA_HAVE_FRANKEN=1)
+  add_executable(franken-agent-hy4-cpu
+    ${_hy4_repo_root}/franken/agent/franken_agent_hy4.cpp
+    ${_hy4_repo_root}/franken/agent/agent_loop.cpp
+    hy4_cpu_experts.cpp hy4_cpu_k512.cpp
+    "${engine_root}/src/artifact/strata_reader.cpp" "${engine_root}/src/quant/sk_codecs.cpp")
+  target_include_directories(franken-agent-hy4-cpu PRIVATE "${engine_root}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(franken-agent-hy4-cpu PRIVATE franken_ipc Threads::Threads ${_hy4_zstd_target})
+endif()
+
 if(STRATA_HY4_DISTRIBUTED)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "Hy4 distributed experts requires Linux CUDA")

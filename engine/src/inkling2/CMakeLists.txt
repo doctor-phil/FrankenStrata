@@ -184,6 +184,29 @@ if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-inkling)
 endif()
 
+# FrankenStrata cross-OS IPC & Inkling-2-Mini agents
+get_filename_component(_ink_repo_root "${_ink_engine_root}/.." ABSOLUTE)
+if(EXISTS "${_ink_repo_root}/franken/wire/franken_ipc.cpp")
+  if(NOT TARGET franken_ipc)
+    add_library(franken_ipc STATIC
+      ${_ink_repo_root}/franken/wire/franken_ipc.cpp
+      ${_ink_repo_root}/franken/profiler/hw_profile.cpp
+      ${_ink_repo_root}/franken/primary/agent_tier.cpp
+      ${_ink_repo_root}/franken/control/tier_controller.cpp)
+    target_include_directories(franken_ipc PUBLIC ${_ink_repo_root} ${_ink_engine_root}/include)
+    target_link_libraries(franken_ipc PUBLIC Threads::Threads)
+    if(UNIX AND NOT APPLE)
+      target_link_libraries(franken_ipc PUBLIC rt)
+    endif()
+  endif()
+  target_link_libraries(strata_inkling_core PUBLIC franken_ipc)
+  target_compile_definitions(strata_inkling_core PUBLIC STRATA_HAVE_FRANKEN=1)
+  add_executable(franken-agent-inkling-cpu
+    ${_ink_repo_root}/franken/agent/franken_agent_inkling.cpp
+    ${_ink_repo_root}/franken/agent/agent_loop.cpp)
+  target_link_libraries(franken-agent-inkling-cpu PRIVATE franken_ipc strata_inkling_core)
+endif()
+
 # The host S_K row kernels (ink_host_avx2.cpp) against a scalar reference, bit for bit (no GPU; skips itself on a CPU without AVX2)
 if(STRATA_BUILD_TESTS)
   add_executable(ink_host_sk_test ${_ink_engine_root}/tests/core/ink_host_sk_test.cpp)

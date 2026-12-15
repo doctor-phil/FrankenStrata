@@ -829,6 +829,11 @@ if(STRATA_HAVE_Q4S_BUILD)
 endif()
 add_executable(franken-profile ${FRANKEN_ROOT}/franken/profiler/franken_profile.cpp)
 target_link_libraries(franken-profile PRIVATE franken_ipc strata_kernels_cpu)
+if(STRATA_NATIVE_EXPERTS)
+  add_executable(franken-agent-q36-cpu ${FRANKEN_ROOT}/franken/agent/franken_agent_q36.cpp
+                                       ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp)
+  target_link_libraries(franken-agent-q36-cpu PRIVATE franken_ipc strata_kernels_cpu strata_artifact)
+endif()
 if(STRATA_BUILD_TESTS)
   add_executable(franken_ipc_test ${FRANKEN_ROOT}/franken/tests/franken_ipc_test.cpp)
   target_link_libraries(franken_ipc_test PRIVATE franken_ipc)
@@ -1157,6 +1162,24 @@ if(STRATA_BUILD_HY4)
     target_link_libraries(strata-hy4 PRIVATE "${STRATA_HY4_ZSTD_LIBRARY}")
   elseif(_strata_hy4_zstd_bundled)
     target_link_libraries(strata-hy4 PRIVATE strata_zstd_dec)
+  endif()
+  if(TARGET franken_ipc)
+    target_link_libraries(strata-hy4 PRIVATE franken_ipc)
+    target_compile_definitions(strata-hy4 PRIVATE STRATA_HAVE_FRANKEN=1)
+    add_executable(franken-agent-hy4-cpu
+      ${FRANKEN_ROOT}/franken/agent/franken_agent_hy4.cpp
+      ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp
+      src/hy4flash/run/hy4_cpu_experts.cpp
+      src/hy4flash/run/hy4_cpu_k512.cpp
+      ${_strata_hy4_reader})
+    target_include_directories(franken-agent-hy4-cpu PRIVATE include src/hy4flash/run)
+    target_link_libraries(franken-agent-hy4-cpu PRIVATE franken_ipc strata_quant Threads::Threads)
+    if(STRATA_HY4_ZSTD_INCLUDE_DIR AND STRATA_HY4_ZSTD_LIBRARY)
+      target_include_directories(franken-agent-hy4-cpu PRIVATE "${STRATA_HY4_ZSTD_INCLUDE_DIR}")
+      target_link_libraries(franken-agent-hy4-cpu PRIVATE "${STRATA_HY4_ZSTD_LIBRARY}")
+    elseif(_strata_hy4_zstd_bundled)
+      target_link_libraries(franken-agent-hy4-cpu PRIVATE strata_zstd_dec)
+    endif()
   endif()
 endif()
 
