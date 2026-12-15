@@ -12,15 +12,20 @@
 
 #include <atomic>
 #include <cmath>
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
-#include <sys/wait.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #define FRANKEN_CHECK(cond)                                                            \
     do {                                                                               \
@@ -55,7 +60,7 @@ fw::Geometry sample_geometry() {
 }
 
 std::string unique_shm_name(const char* tag) {
-    return "/franken_test_" + std::string(tag) + "_" + std::to_string(::getpid());
+    return "/fk_" + std::string(tag) + "_" + std::to_string(fi::current_pid() % 100000ull);
 }
 
 void test_layout_math() {
@@ -200,6 +205,7 @@ void test_heartbeat_staleness_and_sigkill() {
     std::string err;
     assert(seg.create(name, g, blobs, err));
 
+#if !defined(_WIN32)
     const pid_t pid = ::fork();
     assert(pid >= 0);
     if (pid == 0) {
@@ -210,25 +216,44 @@ void test_heartbeat_staleness_and_sigkill() {
         cb->agent_state.value.store(uint32_t(fw::AgentState::Ready), std::memory_order_release);
         for (;;) {
             cb->heartbeat.value.fetch_add(1, std::memory_order_release);
-            ::usleep(10000);
+            fi::sleep_us(10000);
         }
         _exit(0);
     }
+#else
+    std::atomic<bool> stop_hb{false};
+    std::thread hb_worker([&] {
+        fi::ShmSegment child;
+        std::string cerr;
+        assert(child.attach(name, cerr));
+        auto* cb = child.control();
+        cb->agent_state.value.store(uint32_t(fw::AgentState::Ready), std::memory_order_release);
+        while (!stop_hb.load(std::memory_order_acquire)) {
+            cb->heartbeat.value.fetch_add(1, std::memory_order_release);
+            fi::sleep_us(10000);
+        }
+    });
+#endif
 
     auto* cb = seg.control();
     const uint64_t t_wait0 = fi::now_ns();
     while (cb->heartbeat.value.load(std::memory_order_acquire) < 3) {
         assert(fi::now_ns() - t_wait0 < 2000000000ull);
-        ::usleep(5000);
+        fi::sleep_us(5000);
     }
     fi::HeartbeatMonitor live_hm;
     live_hm.reset(cb->heartbeat.value.load(std::memory_order_acquire));
-    ::usleep(40000);
+    fi::sleep_us(40000);
     assert(!live_hm.check_stale(cb->heartbeat.value.load(std::memory_order_acquire)));
 
+#if !defined(_WIN32)
     assert(::kill(pid, SIGKILL) == 0);
     int status = 0;
     assert(::waitpid(pid, &status, 0) == pid);
+#else
+    stop_hb.store(true, std::memory_order_release);
+    hb_worker.join();
+#endif
     const uint64_t tkill = fi::now_ns();
     bool went_stale = false;
     while (fi::now_ns() - tkill < 800000000ull) {
@@ -236,7 +261,7 @@ void test_heartbeat_staleness_and_sigkill() {
             went_stale = true;
             break;
         }
-        ::usleep(10000);
+        fi::sleep_us(10000);
     }
     assert(went_stale);
     seg.close();
@@ -253,23 +278,21 @@ void test_cross_process_handshake_and_ring_rounds() {
 
     constexpr int kRounds = 36;  // > 4x kRingSlots (8)
 
-    const pid_t pid = ::fork();
-    assert(pid >= 0);
-    if (pid == 0) {
+    auto run_agent_side = [&]() -> int {
         fi::ShmSegment agent;
         std::string aerr;
-        if (!agent.attach(name, aerr)) _exit(10);
+        if (!agent.attach(name, aerr)) return 10;
         auto* cb = agent.control();
-        if (!fi::pack_identity_matches(cb->geometry.pack, g.pack)) _exit(11);
+        if (!fi::pack_identity_matches(cb->geometry.pack, g.pack)) return 11;
 
-        cb->caps = {fw::kDefaultMaxTokens, fw::kDefaultMaxEntries, 128, uint32_t(fw::AgentVendor::Cpu)};
+        cb->caps = {fw::kDefaultMaxTokens, fw::kDefaultMaxEntries, 128, uint32_t(fw::AgentVendor::Cpu), 0};
         cb->agent_state.value.store(uint32_t(fw::AgentState::Loading), std::memory_order_release);
         fw::AckMsg hello{};
         hello.type = uint32_t(fw::AckType::Hello);
         hello.seq = 0;
         hello.hello.caps = cb->caps;
         hello.hello.pack_size = g.pack.gguf_shard_list_hash;
-        if (!fi::ring_push(*agent.ack_ring(), hello)) _exit(12);
+        if (!fi::ring_push(*agent.ack_ring(), hello)) return 12;
 
         uint64_t last_seq = 0;
         bool running = true;
@@ -290,7 +313,7 @@ void test_cross_process_handshake_and_ring_rounds() {
                     ack.type = uint32_t(fw::AckType::OpenAck);
                     ack.seq = cm.seq;
                     ack.open_ack = {cm.open.gen, cm.open.n_fill, agent.plan().agent_bitmap_offset};
-                    if (!fi::ring_push(*agent.ack_ring(), ack)) _exit(13);
+                    if (!fi::ring_push(*agent.ack_ring(), ack)) return 13;
                     cb->agent_state.value.store(uint32_t(fw::AgentState::Ready), std::memory_order_release);
                 } else if (cm.type == uint32_t(fw::CtrlType::Bye)) {
                     cb->agent_state.value.store(uint32_t(fw::AgentState::Dead), std::memory_order_release);
@@ -321,14 +344,23 @@ void test_cross_process_handshake_and_ring_rounds() {
                 });
             }
         }
-        _exit(0);
-    }
+        return 0;
+    };
+
+#if !defined(_WIN32)
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) _exit(run_agent_side());
+#else
+    int agent_rc = -1;
+    std::thread agent_thread([&] { agent_rc = run_agent_side(); });
+#endif
 
     fw::AckMsg ack{};
     const uint64_t t0 = fi::now_ns();
     while (!fi::ring_pop(*seg.ack_ring(), ack)) {
         assert(fi::now_ns() - t0 < 2000000000ull);
-        ::usleep(1000);
+        fi::sleep_us(1000);
     }
     assert(ack.type == uint32_t(fw::AckType::Hello));
     assert(ack.hello.caps.slot_count == 128);
@@ -347,7 +379,7 @@ void test_cross_process_handshake_and_ring_rounds() {
 
     while (!fi::ring_pop(*seg.ack_ring(), ack)) {
         assert(fi::now_ns() - t0 < 2000000000ull);
-        ::usleep(1000);
+        fi::sleep_us(1000);
     }
     assert(ack.type == uint32_t(fw::AckType::OpenAck));
     assert(ack.open_ack.n_resident == 4);
@@ -389,11 +421,50 @@ void test_cross_process_handshake_and_ring_rounds() {
     assert(fi::ring_push(*seg.ctrl_ring(), bye));
     fi::futex_wake_u64_low(&seg.control()->doorbell_seq.value);
 
+#if !defined(_WIN32)
     int status = 0;
     assert(::waitpid(pid, &status, 0) == pid);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#else
+    agent_thread.join();
+    assert(agent_rc == 0);
+#endif
     seg.close();
     std::printf("[PASS] test_cross_process_handshake_and_ring_rounds (%d rounds)\n", kRounds);
+}
+
+void test_single_file_pack_identity() {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() /
+                         ("franken_single_" + std::to_string(fi::current_pid()) + ".strata");
+    std::vector<uint8_t> payload(200000, 0x3Cu);
+    payload[0] = 'S'; payload[1] = 'T'; payload[2] = 'R'; payload[3] = 'A';
+    payload.back() = 0x99u;
+    {
+        std::ofstream os(tmp, std::ios::binary);
+        os.write(reinterpret_cast<const char*>(payload.data()), std::streamsize(payload.size()));
+    }
+
+    fw::PackIdentity id1{}, id2{}, id3{};
+    std::string err;
+    assert(fi::compute_single_file_identity(tmp.string(), id1, err));
+    assert(fi::compute_single_file_identity(tmp.string(), id2, err));
+    assert(id1.format == uint32_t(fw::PackFormat::SingleFile));
+    assert(id1.experts_bin_size == payload.size());
+    assert(fi::pack_identity_matches(id1, id2));
+
+    // Flip one byte in the trailer -> hash must change.
+    payload.back() = 0x77u;
+    {
+        std::ofstream os(tmp, std::ios::binary);
+        os.write(reinterpret_cast<const char*>(payload.data()), std::streamsize(payload.size()));
+    }
+    assert(fi::compute_single_file_identity(tmp.string(), id3, err));
+    assert(!fi::pack_identity_matches(id1, id3));
+
+    std::error_code ec;
+    fs::remove(tmp, ec);
+    std::printf("[PASS] test_single_file_pack_identity\n");
 }
 
 }  // namespace
@@ -404,6 +475,7 @@ int main() {
     test_salvage_race_guard();
     test_heartbeat_staleness_and_sigkill();
     test_cross_process_handshake_and_ring_rounds();
+    test_single_file_pack_identity();
     std::printf("ALL franken_ipc_test CHECKS PASSED\n");
     return 0;
 }

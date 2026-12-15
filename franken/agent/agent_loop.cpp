@@ -11,7 +11,6 @@
 #include <deque>
 #include <mutex>
 #include <thread>
-#include <unistd.h>
 
 namespace franken {
 namespace agent {
@@ -87,7 +86,7 @@ bool run_agent_loop(const AgentLoopConfig& cfg,
             err = "timed out waiting for shm segment " + cfg.shm_name + ": " + aerr;
             return false;
         }
-        ::usleep(20000);
+        ipc::sleep_us(20000);
     }
 
     wire::ControlBlock* cb = seg.control();

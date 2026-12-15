@@ -143,6 +143,13 @@ public:
                         const std::vector<std::pair<int32_t, int32_t>>& primary_adopted,
                         const std::vector<std::pair<int32_t, int32_t>>& primary_evicted);
 
+    // Invoked when Primary's elastic KV cache grows and evicts cold Tier-0 experts
+    // from Primary VRAM. Cascades those displaced (layer, expert) pairs directly into
+    // free or colder Agent GPU VRAM slots via async PROMOTE instead of dropping to CPU.
+    void on_kv_evict(const std::vector<std::pair<int32_t, int32_t>>& evicted,
+                     const std::vector<float>& usage = {},
+                     const std::vector<int32_t>& primary_res = {});
+
     // Diagnostics & counters
     const LinearLatencyModel& cpu_model() const { return cpu_model_; }
     const LinearLatencyModel& agent_model(size_t idx) const { return agent_models_[idx]; }
@@ -153,6 +160,7 @@ public:
     uint64_t adapt_rounds() const { return adapt_rounds_; }
     uint64_t dedup_demotes() const { return dedup_demotes_; }
     uint64_t cascade_promotes() const { return cascade_promotes_; }
+    uint64_t kv_cascade_promotes() const { return kv_cascade_promotes_; }
     uint64_t miss_promotes() const { return miss_promotes_; }
     uint64_t move_cost_rejected() const { return move_cost_rejected_; }
 
@@ -175,6 +183,7 @@ private:
     uint64_t adapt_rounds_ = 0;
     uint64_t dedup_demotes_ = 0;
     uint64_t cascade_promotes_ = 0;
+    uint64_t kv_cascade_promotes_ = 0;
     uint64_t miss_promotes_ = 0;
     uint64_t move_cost_rejected_ = 0;
 };

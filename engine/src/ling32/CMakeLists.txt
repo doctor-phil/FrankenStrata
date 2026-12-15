@@ -78,6 +78,29 @@ add_executable(strata-ling32 ling32_main.cpp)
 target_compile_definitions(strata-ling32 PRIVATE LING32_VERSION="${LING32_VERSION}")
 target_link_libraries(strata-ling32 PRIVATE ling32_core)
 
+# ---- FrankenStrata cross-OS IPC & Ling-3.2 multi-vendor agents -------------
+get_filename_component(_franken_repo_root "${engine_root}/.." ABSOLUTE)
+if(EXISTS "${_franken_repo_root}/franken/wire/franken_ipc.cpp")
+  add_library(franken_ipc STATIC
+    ${_franken_repo_root}/franken/wire/franken_ipc.cpp
+    ${_franken_repo_root}/franken/profiler/hw_profile.cpp
+    ${_franken_repo_root}/franken/primary/agent_tier.cpp
+    ${_franken_repo_root}/franken/control/tier_controller.cpp)
+  target_include_directories(franken_ipc PUBLIC ${_franken_repo_root} ${engine_root}/include)
+  target_link_libraries(franken_ipc PUBLIC Threads::Threads)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(franken_ipc PUBLIC rt)
+  endif()
+  target_link_libraries(strata-ling32 PRIVATE franken_ipc)
+  target_compile_definitions(strata-ling32 PRIVATE STRATA_HAVE_FRANKEN=1)
+
+  add_executable(franken-agent-ling32-cpu
+    ${_franken_repo_root}/franken/agent/franken_agent_ling32.cpp
+    ${_franken_repo_root}/franken/agent/agent_loop.cpp)
+  target_include_directories(franken-agent-ling32-cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(franken-agent-ling32-cpu PRIVATE franken_ipc ling32_core)
+endif()
+
 enable_testing()
 find_package(Python3 COMPONENTS Interpreter)
 set(_tests_dir "${engine_root}/tests/ling32")
@@ -141,6 +164,14 @@ if(LING32_SYCL)
   target_link_libraries(ling32_gpu PUBLIC ling32_core)
   target_compile_definitions(strata-ling32 PRIVATE LING32_HAVE_CUDA=1)
   target_link_libraries(strata-ling32 PRIVATE ling32_gpu)
+  if(TARGET franken_ipc)
+    add_executable(franken-agent-ling32-sycl
+      ${_franken_repo_root}/franken/agent/franken_agent_ling32.cpp
+      ${_franken_repo_root}/franken/agent/agent_loop.cpp)
+    target_compile_definitions(franken-agent-ling32-sycl PRIVATE LING32_AGENT_GPU=1)
+    target_include_directories(franken-agent-ling32-sycl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(franken-agent-ling32-sycl PRIVATE franken_ipc ling32_gpu)
+  endif()
   foreach(_t ling32_kernel_test ling32_model_test ling32_forward_test ling32_spec_test)
     set_source_files_properties(${_tests_dir}/${_t}.cu PROPERTIES LANGUAGE CXX)
     add_executable(${_t} ${_tests_dir}/${_t}.cu)
@@ -235,6 +266,20 @@ elseif(LING32_CUDA OR LING32_HIP)
   target_compile_definitions(strata-ling32 PRIVATE LING32_HAVE_CUDA=1)
   target_link_libraries(strata-ling32 PRIVATE ling32_gpu)
   set_target_properties(strata-ling32 PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  if(TARGET franken_ipc)
+    if(LING32_HIP)
+      set(_l32_franken_agent franken-agent-ling32-hip)
+    else()
+      set(_l32_franken_agent franken-agent-ling32-cuda)
+    endif()
+    add_executable(${_l32_franken_agent}
+      ${_franken_repo_root}/franken/agent/franken_agent_ling32.cpp
+      ${_franken_repo_root}/franken/agent/agent_loop.cpp)
+    target_compile_definitions(${_l32_franken_agent} PRIVATE LING32_AGENT_GPU=1)
+    target_include_directories(${_l32_franken_agent} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(${_l32_franken_agent} PRIVATE franken_ipc ling32_gpu)
+    set_target_properties(${_l32_franken_agent} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  endif()
   add_executable(ling32_kernel_test ${_tests_dir}/ling32_kernel_test.cu)
   target_link_libraries(ling32_kernel_test PRIVATE ling32_gpu)
   set_target_properties(ling32_kernel_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)

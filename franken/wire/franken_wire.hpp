@@ -140,13 +140,14 @@ enum class AgentVendor : uint32_t {
 enum class PackFormat : uint32_t {
     ExpertsBin = 0,  // experts.bin — blob index layer * n_expert + expert, no padding (§4.1)
     GgufRoles = 1,   // native GGUF role slices (gate/up/down) (§4.1)
+    SingleFile = 2,  // single-file container (.strata or monolithic .gguf): size + header/footer FNV-1a
 };
 
 struct PackIdentity {
-    uint32_t format;              // PackFormat
+    uint32_t format;                // PackFormat
     uint32_t reserved0;
-    uint64_t experts_bin_size;    // bytes; 0 when format == GgufRoles
-    uint64_t gguf_shard_list_hash;  // hash of the shard list; 0 when ExpertsBin
+    uint64_t experts_bin_size;      // bytes; file size for ExpertsBin and SingleFile, 0 for GgufRoles
+    uint64_t gguf_shard_list_hash;  // shard/file fingerprint hash; 0 for ExpertsBin
 };
 
 // ---------------------------------------------------------------------------

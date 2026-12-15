@@ -803,15 +803,16 @@ target_link_libraries(strata_plan INTERFACE strata_warnings)
 add_executable(strata-plan src/plan/plan_main.cpp)
 target_link_libraries(strata-plan PRIVATE strata_plan)
 
-# ---- FrankenStrata POSIX shared-memory IPC & tier controller (Linux) ------
+# ---- FrankenStrata cross-OS shared-memory IPC & tier controller ------------
+set(FRANKEN_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
+add_library(franken_ipc STATIC ${FRANKEN_ROOT}/franken/wire/franken_ipc.cpp
+                               ${FRANKEN_ROOT}/franken/profiler/hw_profile.cpp
+                               ${FRANKEN_ROOT}/franken/primary/agent_tier.cpp
+                               ${FRANKEN_ROOT}/franken/control/tier_controller.cpp)
+target_include_directories(franken_ipc PUBLIC ${FRANKEN_ROOT} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(franken_ipc PUBLIC Threads::Threads)
 if(UNIX AND NOT APPLE)
-  set(FRANKEN_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
-  add_library(franken_ipc STATIC ${FRANKEN_ROOT}/franken/wire/franken_ipc.cpp
-                                 ${FRANKEN_ROOT}/franken/profiler/hw_profile.cpp
-                                 ${FRANKEN_ROOT}/franken/primary/agent_tier.cpp
-                                 ${FRANKEN_ROOT}/franken/control/tier_controller.cpp)
-  target_include_directories(franken_ipc PUBLIC ${FRANKEN_ROOT} ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(franken_ipc PUBLIC Threads::Threads rt)
+  target_link_libraries(franken_ipc PUBLIC rt)
 endif()
 
 # ---- strata_core (GPU runtime) ---------------------------------------------
@@ -820,25 +821,26 @@ strata_gpu_engine()
 
 strata_cpu_kernels()
 
-if(UNIX AND NOT APPLE)
-  add_executable(franken-agent-cpu ${FRANKEN_ROOT}/franken/agent/franken_agent_cpu.cpp
-                                   ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp)
-  target_link_libraries(franken-agent-cpu PRIVATE franken_ipc strata_kernels_cpu)
-  add_executable(franken-profile ${FRANKEN_ROOT}/franken/profiler/franken_profile.cpp)
-  target_link_libraries(franken-profile PRIVATE franken_ipc strata_kernels_cpu)
-  if(STRATA_BUILD_TESTS)
-    add_executable(franken_ipc_test ${FRANKEN_ROOT}/franken/tests/franken_ipc_test.cpp)
-    target_link_libraries(franken_ipc_test PRIVATE franken_ipc)
-    add_test(NAME franken_ipc_test COMMAND franken_ipc_test)
-    add_executable(franken_phase2_test ${FRANKEN_ROOT}/franken/tests/franken_phase2_test.cpp
-                                       ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp)
-    target_link_libraries(franken_phase2_test PRIVATE franken_ipc strata_kernels_cpu)
-    add_test(NAME franken_phase2_test COMMAND franken_phase2_test)
-    add_executable(franken_phase3_test ${FRANKEN_ROOT}/franken/tests/franken_phase3_test.cpp
-                                       ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp)
-    target_link_libraries(franken_phase3_test PRIVATE franken_ipc strata_kernels_cpu)
-    add_test(NAME franken_phase3_test COMMAND franken_phase3_test)
-  endif()
+add_executable(franken-agent-cpu ${FRANKEN_ROOT}/franken/agent/franken_agent_cpu.cpp
+                                 ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp)
+target_link_libraries(franken-agent-cpu PRIVATE franken_ipc strata_kernels_cpu)
+if(STRATA_HAVE_Q4S_BUILD)
+  target_link_libraries(franken-agent-cpu PRIVATE strata_artifact)
+endif()
+add_executable(franken-profile ${FRANKEN_ROOT}/franken/profiler/franken_profile.cpp)
+target_link_libraries(franken-profile PRIVATE franken_ipc strata_kernels_cpu)
+if(STRATA_BUILD_TESTS)
+  add_executable(franken_ipc_test ${FRANKEN_ROOT}/franken/tests/franken_ipc_test.cpp)
+  target_link_libraries(franken_ipc_test PRIVATE franken_ipc)
+  add_test(NAME franken_ipc_test COMMAND franken_ipc_test)
+  add_executable(franken_phase2_test ${FRANKEN_ROOT}/franken/tests/franken_phase2_test.cpp
+                                     ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp)
+  target_link_libraries(franken_phase2_test PRIVATE franken_ipc)
+  add_test(NAME franken_phase2_test COMMAND franken_phase2_test)
+  add_executable(franken_phase3_test ${FRANKEN_ROOT}/franken/tests/franken_phase3_test.cpp
+                                     ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp)
+  target_link_libraries(franken_phase3_test PRIVATE franken_ipc)
+  add_test(NAME franken_phase3_test COMMAND franken_phase3_test)
 endif()
 
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----

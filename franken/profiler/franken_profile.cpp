@@ -22,20 +22,31 @@
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <string>
-#include <unistd.h>
+#include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#elif defined(__APPLE__)
+#  include <sys/sysctl.h>
+#endif
 
 namespace {
 
@@ -48,7 +59,11 @@ namespace cpu = strata::kernels::cpu;
 std::string utc_timestamp_now() {
     const std::time_t t = std::time(nullptr);
     struct tm tm_utc{};
+#if defined(_WIN32)
+    ::gmtime_s(&tm_utc, &t);
+#else
     ::gmtime_r(&t, &tm_utc);
+#endif
     char buf[64];
     std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
     return buf;
@@ -57,6 +72,21 @@ std::string utc_timestamp_now() {
 void read_host_meminfo(uint64_t& total_b, uint64_t& avail_b) {
     total_b = 0;
     avail_b = 0;
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (::GlobalMemoryStatusEx(&ms)) {
+        total_b = uint64_t(ms.ullTotalPhys);
+        avail_b = uint64_t(ms.ullAvailPhys);
+    }
+#elif defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t sz = sizeof(mem);
+    if (::sysctlbyname("hw.memsize", &mem, &sz, nullptr, 0) == 0) {
+        total_b = mem;
+        avail_b = mem / 2;
+    }
+#else
     std::ifstream in("/proc/meminfo");
     std::string line;
     while (std::getline(in, line)) {
@@ -64,28 +94,13 @@ void read_host_meminfo(uint64_t& total_b, uint64_t& avail_b) {
         if (std::sscanf(line.c_str(), "MemTotal: %llu kB", &kb) == 1) total_b = uint64_t(kb) * 1024ull;
         else if (std::sscanf(line.c_str(), "MemAvailable: %llu kB", &kb) == 1) avail_b = uint64_t(kb) * 1024ull;
     }
+#endif
 }
 
 double median_of(std::vector<double> v) {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
     return v[v.size() / 2];
-}
-
-bool pread_exact(int fd, void* dst, size_t n, uint64_t off, std::string& err) {
-    auto* out = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < n) {
-        const ssize_t r = ::pread(fd, out + done, n - done, off_t(off + done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            err = std::string("pread failed: ") + std::strerror(errno);
-            return false;
-        }
-        if (r == 0) { err = "unexpected EOF in pread"; return false; }
-        done += size_t(r);
-    }
-    return true;
 }
 
 struct ColdBlobEntry {
@@ -105,20 +120,13 @@ bool load_cold_dram_blobs(const std::string& pack_dir, const std::string& native
     const std::filesystem::path exp_bin = std::filesystem::path(pack_dir) / "experts.bin";
     std::error_code ec;
     const bool has_experts_bin = std::filesystem::exists(exp_bin, ec) && !ec;
-    int exp_fd = -1;
-    std::vector<int> role_fds;
+    fi::FileReader exp_reader;
+    std::vector<const fi::FileReader*> role_readers;
     std::vector<std::string> opened_names;
-    std::vector<int> opened_fds;
-
-    auto close_all = [&] {
-        if (exp_fd >= 0) { ::close(exp_fd); exp_fd = -1; }
-        for (int fd : opened_fds) if (fd >= 0) ::close(fd);
-        opened_fds.clear();
-    };
+    std::vector<std::unique_ptr<fi::FileReader>> opened_readers;
 
     if (has_experts_bin) {
-        exp_fd = ::open(exp_bin.c_str(), O_RDONLY | O_CLOEXEC);
-        if (exp_fd < 0) { err = "cannot open " + exp_bin.string(); return false; }
+        if (!exp_reader.open(exp_bin.string(), err)) return false;
     } else {
         if (!lay.native || native_gguf.empty()) {
             err = "load_cold_dram_blobs: missing experts.bin and no --native shard";
@@ -126,7 +134,7 @@ bool load_cold_dram_blobs(const std::string& pack_dir, const std::string& native
         }
         const std::filesystem::path shard1(native_gguf);
         const std::filesystem::path dir = shard1.parent_path();
-        role_fds.assign(size_t(3 * n_layers), -1);
+        role_readers.assign(size_t(3 * n_layers), nullptr);
         for (int32_t l = 0; l < n_layers; ++l) {
             for (int r = 0; r < 3; ++r) {
                 const size_t idx = size_t(3 * l + r);
@@ -135,21 +143,18 @@ bool load_cold_dram_blobs(const std::string& pack_dir, const std::string& native
                     p = dir.empty() ? std::filesystem::path(lay.gguf_file[idx]) : (dir / lay.gguf_file[idx]);
                 }
                 const std::string ps = p.string();
-                int fd = -1;
+                const fi::FileReader* reader = nullptr;
                 for (size_t k = 0; k < opened_names.size(); ++k) {
-                    if (opened_names[k] == ps) { fd = opened_fds[k]; break; }
+                    if (opened_names[k] == ps) { reader = opened_readers[k].get(); break; }
                 }
-                if (fd < 0) {
-                    fd = ::open(ps.c_str(), O_RDONLY | O_CLOEXEC);
-                    if (fd < 0) {
-                        close_all();
-                        err = "cannot open GGUF shard " + ps;
-                        return false;
-                    }
+                if (reader == nullptr) {
+                    auto fr = std::make_unique<fi::FileReader>();
+                    if (!fr->open(ps, err)) return false;
+                    reader = fr.get();
                     opened_names.push_back(ps);
-                    opened_fds.push_back(fd);
+                    opened_readers.push_back(std::move(fr));
                 }
-                role_fds[idx] = fd;
+                role_readers[idx] = reader;
             }
         }
     }
@@ -173,7 +178,7 @@ bool load_cold_dram_blobs(const std::string& pack_dir, const std::string& native
             entry.bytes.resize(bb);
             bool ok = true;
             if (has_experts_bin) {
-                ok = pread_exact(exp_fd, entry.bytes.data(), bb, lay.blob_offset(l, e), err);
+                ok = exp_reader.pread_exact(entry.bytes.data(), bb, lay.blob_offset(l, e), err);
             } else {
                 const cpu::NativeFmt& fm = lay.fmt[size_t(l)];
                 const uint64_t per[3] = {fm.up_off, fm.up_off, uint64_t(bb) - fm.down_off};
@@ -181,15 +186,14 @@ bool load_cold_dram_blobs(const std::string& pack_dir, const std::string& native
                 for (int r = 0; r < 3 && ok; ++r) {
                     const size_t idx = size_t(3 * l + r);
                     const uint64_t off = lay.gguf_off[idx] + per[r] * uint64_t(e);
-                    ok = pread_exact(role_fds[idx], entry.bytes.data() + at[r], size_t(per[r]), off, err);
+                    ok = role_readers[idx]->pread_exact(entry.bytes.data() + at[r], size_t(per[r]), off, err);
                 }
             }
-            if (!ok) { close_all(); return false; }
+            if (!ok) return false;
             total_b += bb;
             out_blobs.push_back(std::move(entry));
         }
     }
-    close_all();
     return !out_blobs.empty();
 }
 
@@ -317,7 +321,7 @@ bool benchmark_agent(const std::string& raw_spec,
             const uint64_t wait_dl = mt0 + 5000000000ull;
             while (tier.has_pending_promote(0, pe) && fi::now_ns() < wait_dl) {
                 if (!tier.poll_control_acks()) break;
-                ::usleep(50);
+                fi::sleep_us(50);
             }
             const uint64_t mt1 = fi::now_ns();
             if (!tier.holds(0, pe)) break;

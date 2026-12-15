@@ -22,6 +22,9 @@
 #include "ling32_trace.hpp"
 #include "ling32_serve.hpp"
 #include "ling32_vision_run.hpp"
+#ifdef STRATA_HAVE_FRANKEN
+#include "franken/primary/ling32_franken_provider.hpp"
+#endif
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -174,6 +177,12 @@ struct RunOpts {
     bool coverage = false;              // --coverage: tier runs measure how well BOTH lookahead predictors (k = 2, 4) cover the true top-8 (counters of the store), without prefetching from the second one
     float turbo_threshold = 0.90f;      // --turbo-ssd-threshold
     int cpu_coexec = 0, cpu_threads = 0;   // --cpu-coexec N: up to N cold experts per decode layer on the CPU (bit-identical arithmetic), --cpu-threads T
+    // FrankenStrata opt-in foreign-vendor agent tiers (--franken-agent SHM[,slots=N], repeatable)
+    std::vector<std::string> franken_agents;
+    std::string franken_profile;
+    bool franken_cost_model = true;
+    int franken_adapt_swaps = 8;
+    double franken_deadline_ms = 0.0;
     bool fast_jobs = false;             // --fast-jobs: jobs mode with last-position logits only (speed and identity runs)
     std::string tier = "auto";
     double vram_budget_gib = 0, ram_budget_gib = 0, hw_vram_gib = 0, hw_ram_gib = 0;
@@ -1010,6 +1019,27 @@ int cmd_run(const RunOpts& o_in) {
         E.set_expert_provider(store.get());
         E.set_demand_sink(plan.prefetch ? static_cast<DemandSink*>(store.get()) : nullptr);
     }
+#ifdef STRATA_HAVE_FRANKEN
+    std::unique_ptr<franken::primary::Ling32FrankenProvider> franken_provider;
+    if (!o.franken_agents.empty()) {
+        if (o.act_q8 || o.moe_q8) {
+            std::fprintf(stderr, "strata-ling32: --franken-agent requires float activations (omit --act q8 / --moe-q8)\n");
+            return 2;
+        }
+        franken::primary::EngineAdapterConfig fcfg{};
+        fcfg.agent_specs = o.franken_agents;
+        fcfg.profile_path = o.franken_profile;
+        fcfg.cost_model = o.franken_cost_model;
+        fcfg.adapt_swaps = o.franken_adapt_swaps;
+        fcfg.deadline_ms = o.franken_deadline_ms;
+        franken_provider = std::make_unique<franken::primary::Ling32FrankenProvider>();
+        if (!franken_provider->init(f, M, store.get(), fcfg, o.clamp_after, err)) {
+            std::fprintf(stderr, "strata-ling32: franken init failed: %s\n", err.c_str());
+            return 1;
+        }
+        E.set_expert_provider(franken_provider.get());
+    }
+#endif
     size_t fr = 0, tot = 0;
     cudaMemGetInfo(&fr, &tot);
     std::printf("ready in %.1f s; GPU memory %.2f / %.2f GiB used; activations %s, SwiGLU clamp %s silu\n", now_s() - t0, (tot - fr) / 1073741824.0, tot / 1073741824.0, o.act_q8 ? "Q8_1" : "float32",
@@ -1762,6 +1792,14 @@ int main(int argc, char** argv) {
         else if (a == "--fast-jobs") o.fast_jobs = true;
         else if (a == "--cpu-coexec") o.cpu_coexec = std::atoi(nx().c_str());
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(nx().c_str());
+        else if (a == "--franken-agent") o.franken_agents.push_back(nx());
+        else if (a == "--franken-profile") o.franken_profile = nx();
+        else if (a == "--franken-cost-model") {
+            const std::string v = nx();
+            o.franken_cost_model = (v != "off" && v != "0" && v != "false");
+        }
+        else if (a == "--franken-adapt-swaps") o.franken_adapt_swaps = std::atoi(nx().c_str());
+        else if (a == "--franken-deadline-ms") o.franken_deadline_ms = std::atof(nx().c_str());
         else if (a == "--coverage") o.coverage = true;
         else if (a == "--tier") o.tier = nx();
         else if (a == "--vram-budget-gib") o.vram_budget_gib = std::atof(nx().c_str());

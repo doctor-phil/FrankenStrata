@@ -23,6 +23,10 @@
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/sycl_queue.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/q4s_expert_sycl.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -112,35 +116,74 @@ public:
                 return false;
             }
         }
-        if (!fi::compute_pack_identity(pack_dir_, native_gguf_, lay, out_pack, err)) {
-            return false;
-        }
-
-        const bool has_experts_bin =
-            std::filesystem::exists(std::filesystem::path(pack_dir_) / "experts.bin");
-        if (lay.native && !has_experts_bin) {
-            if (native_gguf_.empty()) {
-                err = "SyclAgentBackend: native pack has no experts.bin; pass --native <shard1.gguf>";
-                return false;
-            }
-            gguf_src_ = std::make_unique<strata::core::GgufExpertSource>();
-            if (!gguf_src_->open(native_gguf_, g.n_layers, g.n_expert, err)) {
-                gguf_src_.reset();
-                return false;
-            }
-            src_ = gguf_src_.get();
-        } else {
-            file_src_ = std::make_unique<strata::core::FileExpertSource>();
-            if (!native_gguf_.empty()) file_src_->set_gguf(native_gguf_);
-            if (!file_src_->open(pack_dir_, g.n_layers, g.n_expert, err)) {
-                file_src_.reset();
-                return false;
-            }
-            src_ = file_src_.get();
-        }
 
         q_ = &dpct::get_in_order_queue();
         const std::string dev_name = q_->get_device().get_info<sycl::info::device::name>();
+
+#if defined(STRATA_HAVE_Q4S)
+        if (lay.sk) {
+            std::string q4s_path;
+            if (native_gguf_.size() >= 7 && native_gguf_.compare(native_gguf_.size() - 7, 7, ".strata") == 0) {
+                q4s_path = native_gguf_;
+            } else if (!native_gguf_.empty()) {
+                try {
+                    strata::GgufFile head(native_gguf_);
+                    if (const auto* kv = head.get("qwen4exp.strata_experts");
+                        kv != nullptr && kv->type == strata::MetaType::STRING && !kv->s.empty()) {
+                        std::filesystem::path rp(kv->s);
+                        if (rp.is_relative()) rp = std::filesystem::path(native_gguf_).parent_path() / rp;
+                        q4s_path = rp.string();
+                    }
+                } catch (const std::exception& ex) {
+                    err = std::string("SyclAgentBackend: reading qwen4exp.strata_experts: ") + ex.what();
+                    return false;
+                }
+            }
+            if (q4s_path.empty()) {
+                err = "SyclAgentBackend: v6 Q4S pack requires --native GGUF with qwen4exp.strata_experts (or .strata path)";
+                return false;
+            }
+            if (!fi::compute_single_file_identity(q4s_path, out_pack, err)) return false;
+            q4s_src_ = std::make_unique<strata::core::Q4sExpertSource>();
+            if (!q4s_src_->open(q4s_path, lay, err)) {
+                q4s_src_.reset();
+                return false;
+            }
+            src_ = q4s_src_.get();
+            if (!strata::kernels::q4s_init(*q_)) {
+                err = "SyclAgentBackend: q4s_init failed";
+                shutdown();
+                return false;
+            }
+        } else
+#endif
+        {
+            if (!fi::compute_pack_identity(pack_dir_, native_gguf_, lay, out_pack, err)) {
+                return false;
+            }
+            const bool has_experts_bin =
+                std::filesystem::exists(std::filesystem::path(pack_dir_) / "experts.bin");
+            if (lay.native && !has_experts_bin) {
+                if (native_gguf_.empty()) {
+                    err = "SyclAgentBackend: native pack has no experts.bin; pass --native <shard1.gguf>";
+                    return false;
+                }
+                gguf_src_ = std::make_unique<strata::core::GgufExpertSource>();
+                if (!gguf_src_->open(native_gguf_, g.n_layers, g.n_expert, err)) {
+                    gguf_src_.reset();
+                    return false;
+                }
+                src_ = gguf_src_.get();
+            } else {
+                file_src_ = std::make_unique<strata::core::FileExpertSource>();
+                if (!native_gguf_.empty()) file_src_->set_gguf(native_gguf_);
+                if (!file_src_->open(pack_dir_, g.n_layers, g.n_expert, err)) {
+                    file_src_.reset();
+                    return false;
+                }
+                src_ = file_src_.get();
+            }
+        }
 
         // Verify USM host-pinned staging coherency before enabling it.
         usm_staging_ok_ = verify_usm_staging_coherency(q_);
@@ -194,13 +237,24 @@ public:
             d_q8_ = sycl::malloc_device<uint8_t>(q8_bytes, *q_);
             d_scales_ = sycl::malloc_device<float>(size_t(cap_tok_) * size_t(g.n_embd / 32), *q_);
             d_scratch_ = sycl::malloc_device(scratch_bytes, *q_);
+#if defined(STRATA_HAVE_Q4S)
+            if (lay.sk) {
+                d_xr_ = sycl::malloc_device<float>(size_t(cap_tok_) * size_t(g.n_embd), *q_);
+                d_q4s_gu_ = sycl::malloc_device<float>(strata::kernels::q4s_gu_scratch_floats(cap_ent_, ff), *q_);
+                d_q4s_act_ = sycl::malloc_device<float>(strata::kernels::q4s_act_scratch_floats(cap_ent_, ff), *q_);
+            }
+#endif
         } catch (const std::exception& ex) {
             err = std::string("SyclAgentBackend: workspace alloc failed: ") + ex.what();
             shutdown();
             return false;
         }
         if (!h_x_ || !h_q8_ || !h_out_ || !h_meta_ || !d_x_ || !d_out_ ||
-            !d_meta_ || !d_q8_ || !d_scales_ || !d_scratch_) {
+            !d_meta_ || !d_q8_ || !d_scales_ || !d_scratch_
+#if defined(STRATA_HAVE_Q4S)
+            || (lay.sk && (!d_xr_ || !d_q4s_gu_ || !d_q4s_act_))
+#endif
+        ) {
             err = "SyclAgentBackend: SYCL malloc returned nullptr";
             shutdown();
             return false;
@@ -237,7 +291,11 @@ public:
         out_caps.max_entries_per_window = cap_ent_;
         out_caps.slot_count = est_slots;
         out_caps.vendor = uint32_t(fw::AgentVendor::Sycl);
+#if defined(STRATA_HAVE_Q4S)
+        out_caps.feature_flags = lay.sk ? fw::kCapCompactRows : (fw::kCapQ8_1Activations | fw::kCapCompactRows);
+#else
         out_caps.feature_flags = fw::kCapQ8_1Activations | fw::kCapCompactRows;
+#endif
         return true;
     }
 
@@ -262,7 +320,11 @@ public:
             if (l < 0 || l >= g_.n_layers || e < 0 || e >= g_.n_expert) continue;
             const size_t idx = size_t(l) * size_t(g_.n_expert) + size_t(e);
             if (seen[idx]) continue;
+#if defined(STRATA_HAVE_Q4S)
+            const uint64_t b = lay.sk ? lay.blob_bytes(l, e) : lay.blob_bytes(l);
+#else
             const uint64_t b = lay.blob_bytes(l);
+#endif
             const uint64_t b256 = lay.native ? ((b + 255) / 256 * 256) : lay.max_blob;
             if (used + b256 > vram_budget_) break;
             if (max_slots_ > 0 && pick.size() >= size_t(max_slots_)) break;
@@ -292,7 +354,12 @@ public:
                 err = "SyclAgentBackend::open_fill: blob read or admit failed";
                 return false;
             }
-            if (!cache_.fill_slot_blocking(slot, b, err, int64_t(lay.blob_bytes(l)))) {
+#if defined(STRATA_HAVE_Q4S)
+            const int64_t bb = int64_t(lay.sk ? lay.blob_bytes(l, e) : lay.blob_bytes(l));
+#else
+            const int64_t bb = int64_t(lay.blob_bytes(l));
+#endif
+            if (!cache_.fill_slot_blocking(slot, b, err, bb)) {
                 return false;
             }
             res_[size_t(l) * size_t(g_.n_expert) + size_t(e)] = slot;
@@ -302,7 +369,12 @@ public:
         // Verify slot 0 byte-for-byte after fill.
         const auto [l0, e0] = out_loaded.front();
         const int32_t s0 = res_[size_t(l0) * size_t(g_.n_expert) + size_t(e0)];
-        if (!cache_.verify_slot(s0, src_->blob(l0, e0), err, int64_t(lay.blob_bytes(l0)))) {
+#if defined(STRATA_HAVE_Q4S)
+        const int64_t b0 = int64_t(lay.sk ? lay.blob_bytes(l0, e0) : lay.blob_bytes(l0));
+#else
+        const int64_t b0 = int64_t(lay.blob_bytes(l0));
+#endif
+        if (!cache_.verify_slot(s0, src_->blob(l0, e0), err, b0)) {
             return false;
         }
         std::fprintf(stderr, "franken-agent-sycl: verified slot 0, resident %zu experts (%.2f GiB VRAM, %s slots)\n",
@@ -344,7 +416,11 @@ public:
         for (const auto& [key, le] : warm_targets) {
             const int32_t wl = le.first;
             const int32_t we = le.second;
+#if defined(STRATA_HAVE_Q4S)
+            const bool can_q8 = lay.native && !lay.sk && !key.had_gu;
+#else
             const bool can_q8 = lay.native && !key.had_gu;
+#endif
             for (int32_t r = 1; r <= max_r; ++r) {
                 int32_t wids[3] = {we, we, we};
                 int32_t wkind[3] = {3, 3, 3};
@@ -381,7 +457,11 @@ public:
         }
         const size_t idx = size_t(layer) * size_t(g_.n_expert) + size_t(expert);
         const cpu::ExpertLayout& lay = cpu::expert_layout();
+#if defined(STRATA_HAVE_Q4S)
+        const uint64_t need = lay.sk ? lay.blob_bytes(layer, expert) : lay.blob_bytes(layer);
+#else
         const uint64_t need = lay.blob_bytes(layer);
+#endif
 
         // 1. Claim a freed slot with room >= need under res_mu_, then release lock
         //    before performing blob I/O and H2D copy on refill_q_.
@@ -549,6 +629,17 @@ public:
         try {
             q_->memcpy(d_meta_, h_meta_, sizeof(SyclMeta));
 
+#if defined(STRATA_HAVE_Q4S)
+            if (lay.sk) {
+                const cpu::NativeFmt& f = lay.fmt[size_t(layer)];
+                q_->memcpy(d_x_, h_x_, fp32_bytes);
+                strata::kernels::q4s_fwht128(d_x_, d_xr_, n_tok, g_.n_embd, q_);
+                strata::kernels::q4s_expert_grouped(
+                    d_meta_->ptr, d_meta_->start, d_meta_->count,
+                    d_meta_->dst, d_meta_->tok, groups, rows,
+                    d_xr_, d_q4s_gu_, d_q4s_act_, d_out_, g_.n_embd, f.n_ff, q_);
+            } else
+#endif
             if (lay.native) {
                 const cpu::NativeFmt& f = lay.fmt[size_t(layer)];
                 if (act_q8_1 && !f.had_gu) {
@@ -629,6 +720,11 @@ public:
                 h_meta_ = nullptr;
             }
             free_ptr(d_x_);
+#if defined(STRATA_HAVE_Q4S)
+            free_ptr(d_xr_);
+            free_ptr(d_q4s_gu_);
+            free_ptr(d_q4s_act_);
+#endif
             free_ptr(d_out_);
             free_ptr(d_meta_);
             free_ptr(d_q8_);
@@ -644,6 +740,9 @@ public:
         res_.clear();
         free_slots_.clear();
         gguf_src_.reset();
+#if defined(STRATA_HAVE_Q4S)
+        q4s_src_.reset();
+#endif
         file_src_.reset();
         src_ = nullptr;
         d_sx_ = nullptr;
@@ -662,6 +761,9 @@ private:
     bool usm_staging_ok_ = false;
 
     std::unique_ptr<strata::core::GgufExpertSource> gguf_src_;
+#if defined(STRATA_HAVE_Q4S)
+    std::unique_ptr<strata::core::Q4sExpertSource> q4s_src_;
+#endif
     std::unique_ptr<strata::core::FileExpertSource> file_src_;
     strata::core::ExpertSource* src_ = nullptr;
 
@@ -684,6 +786,11 @@ private:
     std::vector<SyclMeta> h_meta_vec_;
     std::vector<uint8_t> refill_bounce_vec_;
     float* d_x_ = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+    float* d_xr_ = nullptr;
+    float* d_q4s_gu_ = nullptr;
+    float* d_q4s_act_ = nullptr;
+#endif
     float* d_out_ = nullptr;
     SyclMeta* d_meta_ = nullptr;
     uint8_t* d_q8_ = nullptr;

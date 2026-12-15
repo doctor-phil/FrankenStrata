@@ -18,9 +18,13 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
+
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
-#include <vector>
+#endif
 
 #define FRANKEN_CHECK(cond)                                                            \
     do {                                                                               \
@@ -160,7 +164,7 @@ public:
             }
         }
         // Simulate slow H2D copy OUTSIDE mu_ so compute_slot_ex is never blocked!
-        if (promote_delay_us_ > 0) ::usleep(promote_delay_us_);
+        if (promote_delay_us_ > 0) fi::sleep_us(promote_delay_us_);
         {
             std::lock_guard<std::mutex> lk(mu_);
             slot_of_[size_t(layer) * size_t(g_.n_expert) + size_t(expert)] = slot;
@@ -242,7 +246,7 @@ private:
 
 void test_q8_1_compact_and_async_promote() {
     auto run_case = [](const char* tag, uint32_t agent_caps, uint32_t promote_delay_us) {
-        const std::string shm_name = std::string("/franken_p3_") + tag + "_" + std::to_string(::getpid());
+        const std::string shm_name = std::string("/fk_p3_") + tag + "_" + std::to_string(fi::current_pid() % 100000ull);
         fw::Geometry g{};
         g.n_layers = 2;
         g.n_expert = 16;
@@ -254,9 +258,7 @@ void test_q8_1_compact_and_async_promote() {
         g.pack.experts_bin_size = 2 * 16 * 1024;
         std::vector<uint64_t> blobs(2, 1024);
 
-        const pid_t pid = ::fork();
-        assert(pid >= 0);
-        if (pid == 0) {
+        auto run_agent = [&]() -> bool {
             Phase3MockBackend backend(4, agent_caps, promote_delay_us);
             fa::AgentLoopConfig cfg{};
             cfg.shm_name = shm_name;
@@ -264,9 +266,17 @@ void test_q8_1_compact_and_async_promote() {
             cfg.verbose = false;
             fa::AgentLoopStats stats{};
             std::string aerr;
-            const bool ok = fa::run_agent_loop(cfg, backend, stats, aerr);
-            _exit(ok ? 0 : 1);
-        }
+            return fa::run_agent_loop(cfg, backend, stats, aerr);
+        };
+
+#if !defined(_WIN32)
+        const pid_t pid = ::fork();
+        assert(pid >= 0);
+        if (pid == 0) _exit(run_agent() ? 0 : 1);
+#else
+        bool agent_ok = false;
+        std::thread agent_thread([&] { agent_ok = run_agent(); });
+#endif
 
         fp::AgentSpec spec{shm_name, 4};
         std::vector<std::pair<int32_t, int32_t>> ranked = {{0, 0}, {0, 1}, {0, 2}, {0, 3}};
@@ -325,16 +335,21 @@ void test_q8_1_compact_and_async_promote() {
             while (!tier.holds(0, 5)) {
                 assert(fi::now_ns() - tw0 < 2000000000ull);
                 assert(tier.poll_control_acks());
-                ::usleep(5000);
+                fi::sleep_us(5000);
             }
             assert(tier.move_samples() >= 1);
             assert(tier.c_move_ms() >= 60.0);
         }
 
         tier.close();
+#if !defined(_WIN32)
         int status = 0;
         assert(::waitpid(pid, &status, 0) == pid);
         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#else
+        agent_thread.join();
+        assert(agent_ok);
+#endif
     };
 
     run_case("p3caps", fw::kCapQ8_1Activations | fw::kCapCompactRows, 80000);

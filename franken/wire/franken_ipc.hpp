@@ -1,11 +1,14 @@
-// franken_ipc.hpp — FrankenStrata OS IPC layer over POSIX shared memory & Linux futexes.
+// franken_ipc.hpp — FrankenStrata cross-OS IPC layer over shared memory & cross-process wake.
 //
 // Implements DESIGN §4.4.1 / §4.5 / §4.6 on top of the pure layout definitions
-// in franken/wire/franken_wire.hpp:
-//   - POSIX shm_open / ftruncate / mmap / shm_unlink segment lifecycle
-//   - Non-private cross-process Linux futex wait/wake (FUTEX_WAIT / FUTEX_WAKE)
-//     so host processes and Docker containers sharing /dev/shm synchronize cleanly
-//   - CLOCK_MONOTONIC timestamps and bounded spin-before-park wait loops
+// in franken/wire/franken_wire.hpp across Linux, Windows, and macOS:
+//   - Linux:   POSIX shm_open/mmap + non-private SYS_futex (FUTEX_WAIT / FUTEX_WAKE)
+//              so host processes and Docker containers sharing /dev/shm synchronize cleanly
+//   - Windows: CreateFileMappingA/OpenFileMappingA/MapViewOfFile (Local\...) +
+//              bounded spin and named Win32 Event cross-process wake
+//   - macOS:   POSIX shm_open/mmap (<= 30-char PSHMNAMLEN names) +
+//              bounded spin and POSIX named semaphore / short timed wait
+//   - Portable steady_clock timestamps, sleep_us, current_pid, and FileReader (pread_exact)
 //   - Lock-free SPSC control/ack ring helpers
 //   - Deterministic variable-area partitioning (blob_bytes, fill lists, bitmap, error text)
 
@@ -54,11 +57,36 @@ inline constexpr uint64_t bitmap_words(int32_t n_layers, int32_t n_expert) {
 }
 
 // ---------------------------------------------------------------------------
-// Monotonic clock & CPU pause
+// Monotonic clock, CPU pause, portable sleep/PID, and positional file reader
 // ---------------------------------------------------------------------------
 
 uint64_t now_ns();
 void cpu_relax();
+void sleep_us(uint64_t us);
+uint64_t current_pid();
+
+// Portable thread-safe positional read-only file handle (POSIX pread / Win32 OVERLAPPED ReadFile).
+class FileReader {
+public:
+    FileReader() = default;
+    ~FileReader();
+    FileReader(const FileReader&) = delete;
+    FileReader& operator=(const FileReader&) = delete;
+    FileReader(FileReader&& other) noexcept;
+    FileReader& operator=(FileReader&& other) noexcept;
+
+    bool open(const std::string& path, std::string& err);
+    void close();
+    bool is_open() const;
+    bool pread_exact(void* dst, size_t n, uint64_t offset, std::string& err) const;
+
+private:
+#if defined(_WIN32)
+    void* handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
 
 // ---------------------------------------------------------------------------
 // Cross-process Linux futex primitives (NON-PRIVATE: FUTEX_WAIT / FUTEX_WAKE)
@@ -172,7 +200,19 @@ public:
 
 private:
     std::string name_;
+#if defined(_WIN32)
+    void* map_handle_ = nullptr;
+    void* doorbell_event_ = nullptr;
+    void* slot_event_ = nullptr;
+#else
     int fd_ = -1;
+#if defined(__APPLE__)
+    void* doorbell_sem_ = nullptr;
+    void* slot_sem_ = nullptr;
+    std::string doorbell_sem_name_;
+    std::string slot_sem_name_;
+#endif
+#endif
     uint8_t* base_ = nullptr;
     uint64_t size_ = 0;
     bool owner_ = false;
@@ -292,6 +332,12 @@ void fnv1a_update(uint64_t& h, const void* data, size_t len);
 void fnv1a_u64(uint64_t& h, uint64_t v);
 
 bool pack_identity_matches(const wire::PackIdentity& a, const wire::PackIdentity& b);
+
+// Deterministic SingleFile identity for monolithic .strata containers or standalone .gguf files:
+// hashes file size + first 64 KiB (header/section directory) + last 64 KiB (trailer).
+bool compute_single_file_identity(const std::string& file_path,
+                                  wire::PackIdentity& out,
+                                  std::string& err);
 
 // ---------------------------------------------------------------------------
 // Phase 3 canonical q8_1 wire activation quantizer (matches q8_1_store bit-for-bit)
