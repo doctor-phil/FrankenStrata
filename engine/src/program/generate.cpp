@@ -74,12 +74,10 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
-#if defined(__linux__)
 #include "franken/control/tier_controller.hpp"
 #include "franken/primary/agent_tier.hpp"
 #include "franken/profiler/hw_profile.hpp"
 #include "franken/wire/pack_identity.hpp"
-#endif
 #include "strata/core/layer.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/halo_q4.hpp"
@@ -11728,10 +11726,8 @@ int main(int argc, char** argv) {
     }
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
-#if defined(__linux__)
     std::vector<std::unique_ptr<franken::primary::AgentTier>> franken_tiers;
     franken::control::TierController franken_ctrl;
-#endif
     Drive drive;
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
@@ -11746,10 +11742,23 @@ int main(int argc, char** argv) {
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
     drive.d.peer = peer.valid() ? &peer : nullptr;
-#if defined(__linux__)
     if (!o.franken_agents.empty()) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         franken::wire::PackIdentity pack_id{};
+#if defined(STRATA_HAVE_Q4S)
+        if (lay.sk) {
+            std::string q4s_path;
+            if (!strata::core::read_q4s_strata_path(o.native_preset, q4s_path, err) || q4s_path.empty()) {
+                std::fprintf(stderr, "strata generate: franken Q4S pack identity: %s\n",
+                             err.empty() ? "missing qwen4exp.strata_experts" : err.c_str());
+                return 1;
+            }
+            if (!franken::ipc::compute_single_file_identity(q4s_path, pack_id, err)) {
+                std::fprintf(stderr, "strata generate: franken Q4S pack identity: %s\n", err.c_str());
+                return 1;
+            }
+        } else
+#endif
         if (!franken::ipc::compute_pack_identity(o.pack, o.native_preset, lay, pack_id, err)) {
             std::fprintf(stderr, "strata generate: franken pack identity: %s\n", err.c_str());
             return 1;
@@ -11804,12 +11813,6 @@ int main(int argc, char** argv) {
         }
         drive.d.franken_controller = &franken_ctrl;
     }
-#else
-    if (!o.franken_agents.empty()) {
-        std::fprintf(stderr, "strata generate: --franken-agent is currently supported on Linux only\n");
-        return 2;
-    }
-#endif
     drive.d.hit_cpu_order = o.expert_cache_cpu_order;
     drive.d.split_rows = !o.no_split_rows;
     drive.d.pool = &pool;
@@ -13211,6 +13214,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> owner;
         std::vector<int32_t> rank;
         std::vector<std::pair<float, int32_t>> cold;
+        std::vector<std::pair<int32_t, int32_t>> kv_evicted;
         auto heat = [&](int32_t i) -> float {
             const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
             return u * 1048576.0f - (float) rank[(size_t) i];
@@ -13252,10 +13256,16 @@ int main(int argc, char** argv) {
                         cold.pop_back();
                         host_res[(size_t) oi] = vs;
                         host_res[(size_t) vi] = strata::core::kNotResident;
+                        if (drive.d.franken_controller != nullptr)
+                            kv_evicted.emplace_back((int32_t) (vi / g.n_expert), (int32_t) (vi % g.n_expert));
                         ++moved;
                     }
                 }
-                if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
+                if (vi < 0) {
+                    host_res[(size_t) oi] = strata::core::kNotResident;
+                    if (drive.d.franken_controller != nullptr)
+                        kv_evicted.emplace_back((int32_t) (oi / g.n_expert), (int32_t) (oi % g.n_expert));
+                }
                 ++kvg.evicted;
             }
         }
@@ -13274,6 +13284,9 @@ int main(int argc, char** argv) {
             cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
             std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
+        }
+        if (drive.d.franken_controller != nullptr && !kv_evicted.empty()) {
+            drive.d.franken_controller->on_kv_evict(kv_evicted, drive.d.usage, host_res);
         }
         return true;
     };
@@ -13368,6 +13381,7 @@ int main(int argc, char** argv) {
             // a smaller cache would.  Heat: the adaptive tier's routing counts, then the profile's rank.
             std::vector<int32_t> rank;
             std::vector<std::pair<float, int32_t>> cold;   // the loan region's residents, hottest first
+            std::vector<std::pair<int32_t, int32_t>> kv_evicted;
             auto heat = [&](int32_t i) -> float {
                 const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
                 return u * 1048576.0f - (float) rank[(size_t) i];
@@ -13437,10 +13451,16 @@ int main(int argc, char** argv) {
                             cold.pop_back();
                             host_res[(size_t) oi] = vs;
                             host_res[(size_t) vi] = strata::core::kNotResident;
+                            if (drive.d.franken_controller != nullptr)
+                                kv_evicted.emplace_back((int32_t) (vi / g.n_expert), (int32_t) (vi % g.n_expert));
                             ++moved;
                         }
                     }
-                    if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
+                    if (vi < 0) {
+                        host_res[(size_t) oi] = strata::core::kNotResident;
+                        if (drive.d.franken_controller != nullptr)
+                            kv_evicted.emplace_back((int32_t) (oi / g.n_expert), (int32_t) (oi % g.n_expert));
+                    }
                     ++kvg.evicted;
                 }
             }
@@ -13461,6 +13481,9 @@ int main(int argc, char** argv) {
                 cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
                 std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
+            }
+            if (drive.d.franken_controller != nullptr && !kv_evicted.empty()) {
+                drive.d.franken_controller->on_kv_evict(kv_evicted, drive.d.usage, host_res);
             }
         }
         int64_t fresh = 0;
@@ -17366,9 +17389,7 @@ int main(int argc, char** argv) {
         };
         auto apply_pending = [&](bool wait) {
             if (peer.valid()) peer.apply_pending(wait);
-#if defined(__linux__)
             if (drive.d.franken_controller != nullptr) drive.d.franken_controller->poll_acks();
-#endif
             if (pending.empty()) {
                 // a round where only the peer swapped: its copies have landed (or, without the wait, are still in
                 // flight), and the gate closes with them
@@ -17830,7 +17851,6 @@ int main(int argc, char** argv) {
                     return false;
                 }
             }
-#if defined(__linux__)
             if (drive.d.franken_controller != nullptr) {
                 std::vector<std::pair<int32_t, int32_t>> adopted, evicted;
                 adopted.reserve(swaps.size());
@@ -17841,7 +17861,6 @@ int main(int argc, char** argv) {
                 }
                 drive.d.franken_controller->on_adapt_round(usage_snap, host_res, adopted, evicted);
             }
-#endif
             return true;
         };
         // ---- --adapt-async 1: the asynchronous adaptive tier (opt-in; the resident RAM mode, see the checks where
@@ -29411,9 +29430,7 @@ int main(int argc, char** argv) {
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
         auto apply_pending = [&](bool wait) {
-#if defined(__linux__)
             if (drive.d.franken_controller != nullptr) drive.d.franken_controller->poll_acks();
-#endif
             if (pending.empty()) return;
             // STRATA_TRACE_ADAPT=1: whether a round's copies had landed when the next window read the table
             static const bool trace_pending = std::getenv("STRATA_TRACE_ADAPT") != nullptr;
@@ -29663,7 +29680,6 @@ int main(int argc, char** argv) {
             if (trace_adapt)
                 std::fprintf(stderr, "strata: ADAPT round=%lld swapped %zu of %d slots, usage decayed\n",
                              (long long) adapt_rounds, swaps.size(), o.adapt_swaps);
-#if defined(__linux__)
             if (drive.d.franken_controller != nullptr) {
                 std::vector<std::pair<int32_t, int32_t>> adopted, evicted;
                 adopted.reserve(swaps.size());
@@ -29674,7 +29690,6 @@ int main(int argc, char** argv) {
                 }
                 drive.d.franken_controller->on_adapt_round(usage_snap, host_res, adopted, evicted);
             }
-#endif
             swaps_total += (int64_t) swaps.size();
             ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             return true;
@@ -30357,7 +30372,6 @@ int main(int argc, char** argv) {
             std::printf("%-24s plan %.3f  activation quantize %.3f  jobs %.3f  run %.3f ms/round\n", "dispatch",
                         drive.d.ms_plan / rounds, drive.d.ms_actq / rounds, drive.d.ms_jobs / rounds,
                         drive.d.ms_run / rounds);
-#if defined(__linux__)
         if (!franken_tiers.empty()) {
             for (size_t ai = 0; ai < franken_tiers.size(); ++ai) {
                 const auto& ag = franken_tiers[ai];
@@ -30394,7 +30408,6 @@ int main(int argc, char** argv) {
                         (unsigned long long) franken_ctrl.move_cost_rejected(),
                         franken_ctrl.cpu_model().a, franken_ctrl.cpu_model().b);
         }
-#endif
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);

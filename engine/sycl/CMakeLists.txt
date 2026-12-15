@@ -357,14 +357,15 @@ add_library(strata_kernels STATIC ${_kernels})
 target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
 target_link_libraries(strata_kernels PUBLIC strata_core)
 
+set(FRANKEN_ROOT ${STRATA_ROOT}/..)
+add_library(franken_ipc STATIC ${FRANKEN_ROOT}/franken/wire/franken_ipc.cpp
+                               ${FRANKEN_ROOT}/franken/profiler/hw_profile.cpp
+                               ${FRANKEN_ROOT}/franken/primary/agent_tier.cpp
+                               ${FRANKEN_ROOT}/franken/control/tier_controller.cpp)
+target_include_directories(franken_ipc PUBLIC ${FRANKEN_ROOT})
+target_link_libraries(franken_ipc PUBLIC Threads::Threads)
 if(UNIX AND NOT APPLE)
-  set(FRANKEN_ROOT ${STRATA_ROOT}/..)
-  add_library(franken_ipc STATIC ${FRANKEN_ROOT}/franken/wire/franken_ipc.cpp
-                                 ${FRANKEN_ROOT}/franken/profiler/hw_profile.cpp
-                                 ${FRANKEN_ROOT}/franken/primary/agent_tier.cpp
-                                 ${FRANKEN_ROOT}/franken/control/tier_controller.cpp)
-  target_include_directories(franken_ipc PUBLIC ${FRANKEN_ROOT})
-  target_link_libraries(franken_ipc PUBLIC Threads::Threads rt)
+  target_link_libraries(franken_ipc PUBLIC rt)
 endif()
 
 strata_resolve(_engine src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
@@ -378,10 +379,7 @@ add_library(strata_engine STATIC ${_engine} ${CMAKE_CURRENT_SOURCE_DIR}/src/core
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/dflash2.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/copy_queue.cpp)   # 0.1.43: a queue on the copy engine
 target_include_directories(strata_engine PRIVATE ${STRATA_ROOT}/src/core)   # conversation_checked.hpp (#include "...")
-target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu)
-if(UNIX AND NOT APPLE)
-  target_link_libraries(strata_engine PUBLIC franken_ipc)
-endif()
+target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu franken_ipc)
 if(STRATA_HAVE_Q4S_BUILD)
   # the .strata container reader (Q4sExpertSource, MTP.strata) and its bundled zstd decoder (Section 0 manifest)
   set(_sycl_zstd_dir "${STRATA_ROOT}/third_party/zstd-dec")
@@ -548,13 +546,11 @@ target_compile_definitions(franken-agent-spike PRIVATE STRATA_FRANKEN_SYCL_SPIKE
 target_include_directories(franken-agent-spike PRIVATE ${FRANKEN_ROOT})
 target_link_libraries(franken-agent-spike PRIVATE strata_engine strata_kernels strata_kernels_cpu)
 
-if(UNIX AND NOT APPLE)
-  add_executable(franken-agent-sycl ${FRANKEN_ROOT}/franken/agent/franken_agent_sycl.cpp
-                                    ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp)
-  target_link_libraries(franken-agent-sycl PRIVATE franken_ipc strata_engine strata_kernels strata_kernels_cpu)
-  add_executable(franken-profile ${FRANKEN_ROOT}/franken/profiler/franken_profile.cpp)
-  target_link_libraries(franken-profile PRIVATE franken_ipc strata_kernels_cpu)
-endif()
+add_executable(franken-agent-sycl ${FRANKEN_ROOT}/franken/agent/franken_agent_sycl.cpp
+                                  ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp)
+target_link_libraries(franken-agent-sycl PRIVATE franken_ipc strata_engine strata_kernels strata_kernels_cpu)
+add_executable(franken-profile ${FRANKEN_ROOT}/franken/profiler/franken_profile.cpp)
+target_link_libraries(franken-profile PRIVATE franken_ipc strata_kernels_cpu)
 
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)

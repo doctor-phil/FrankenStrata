@@ -55,12 +55,10 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/core/on_device.hpp"
 #include "b60_layout_host.hpp"
 #include "strata/core/peer_experts.hpp"
-#if defined(__linux__)
 #include "franken/control/tier_controller.hpp"
 #include "franken/primary/agent_tier.hpp"
 #include "franken/profiler/hw_profile.hpp"
 #include "franken/wire/pack_identity.hpp"
-#endif
 #include "strata/core/layer.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -6270,10 +6268,8 @@ int main(int argc, char **argv) try {
     }
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
-#if defined(__linux__)
     std::vector<std::unique_ptr<franken::primary::AgentTier>> franken_tiers;
     franken::control::TierController franken_ctrl;
-#endif
     Drive drive;
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
@@ -6288,10 +6284,36 @@ int main(int argc, char **argv) try {
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
     drive.d.peer = peer.valid() ? &peer : nullptr;
-#if defined(__linux__)
     if (!o.franken_agents.empty()) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         franken::wire::PackIdentity pack_id{};
+#if defined(STRATA_HAVE_Q4S)
+        if (lay.sk) {
+            std::string q4s_path;
+            if (!o.native_preset.empty()) {
+                try {
+                    strata::GgufFile head(o.native_preset);
+                    if (const auto* kv = head.get("qwen4exp.strata_experts");
+                        kv != nullptr && kv->type == strata::MetaType::STRING && !kv->s.empty()) {
+                        std::filesystem::path rp(kv->s);
+                        if (rp.is_relative()) rp = std::filesystem::path(o.native_preset).parent_path() / rp;
+                        q4s_path = rp.string();
+                    }
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "strata generate: franken Q4S pack identity: %s\n", ex.what());
+                    return 1;
+                }
+            }
+            if (q4s_path.empty()) {
+                std::fprintf(stderr, "strata generate: franken Q4S pack identity: missing qwen4exp.strata_experts\n");
+                return 1;
+            }
+            if (!franken::ipc::compute_single_file_identity(q4s_path, pack_id, err)) {
+                std::fprintf(stderr, "strata generate: franken Q4S pack identity: %s\n", err.c_str());
+                return 1;
+            }
+        } else
+#endif
         if (!franken::ipc::compute_pack_identity(o.pack, o.native_preset, lay, pack_id, err)) {
             std::fprintf(stderr, "strata generate: franken pack identity: %s\n", err.c_str());
             return 1;
@@ -6346,12 +6368,6 @@ int main(int argc, char **argv) try {
         }
         drive.d.franken_controller = &franken_ctrl;
     }
-#else
-    if (!o.franken_agents.empty()) {
-        std::fprintf(stderr, "strata generate: --franken-agent is currently supported on Linux only\n");
-        return 2;
-    }
-#endif
     drive.d.hit_cpu_order = o.expert_cache_cpu_order;
     drive.d.split_rows = !o.no_split_rows;
     drive.d.pool = &pool;
@@ -9500,9 +9516,7 @@ int main(int argc, char **argv) try {
         auto apply_pending = [&](bool wait) {
             try {
         if (peer.valid()) peer.apply_pending(wait);
-#if defined(__linux__)
         if (drive.d.franken_controller != nullptr) drive.d.franken_controller->poll_acks();
-#endif
             if (pending.empty()) return;
             if (wait) adapt_ev->wait_and_throw();
             else if (adapt_ev->get_info<
@@ -9791,7 +9805,6 @@ int main(int argc, char **argv) try {
                     return false;
                 }
             }
-#if defined(__linux__)
             if (drive.d.franken_controller != nullptr) {
                 std::vector<std::pair<int32_t, int32_t>> adopted, evicted;
                 adopted.reserve(swaps.size());
@@ -9802,7 +9815,6 @@ int main(int argc, char **argv) try {
                 }
                 drive.d.franken_controller->on_adapt_round(usage_snap, host_res, adopted, evicted);
             }
-#endif
             return true;
         };
         // ---- --adapt-async 1: the asynchronous adaptive tier (opt-in; the resident RAM mode, see the checks where
@@ -14690,9 +14702,7 @@ int main(int argc, char **argv) try {
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
         auto apply_pending = [&](bool wait) {
             try {
-#if defined(__linux__)
         if (drive.d.franken_controller != nullptr) drive.d.franken_controller->poll_acks();
-#endif
         if (pending.empty()) return;
             // STRATA_TRACE_ADAPT=1: whether a round's copies had landed when the next window read the table
             static const bool trace_pending = std::getenv("STRATA_TRACE_ADAPT") != nullptr;
@@ -14864,7 +14874,6 @@ int main(int argc, char **argv) try {
             if (trace_adapt)
                 std::fprintf(stderr, "strata: ADAPT round=%lld swapped %zu of %d slots, usage decayed\n",
                              (long long) adapt_rounds, swaps.size(), o.adapt_swaps);
-#if defined(__linux__)
             if (drive.d.franken_controller != nullptr) {
                 std::vector<std::pair<int32_t, int32_t>> adopted, evicted;
                 adopted.reserve(swaps.size());
@@ -14875,7 +14884,6 @@ int main(int argc, char **argv) try {
                 }
                 drive.d.franken_controller->on_adapt_round(usage_snap, host_res, adopted, evicted);
             }
-#endif
             swaps_total += (int64_t) swaps.size();
             ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             return true;
@@ -15222,7 +15230,6 @@ int main(int argc, char **argv) try {
                             (long long) total);
             }
         }
-#if defined(__linux__)
         if (!franken_tiers.empty()) {
             for (size_t ai = 0; ai < franken_tiers.size(); ++ai) {
                 const auto& ag = franken_tiers[ai];
@@ -15259,7 +15266,6 @@ int main(int argc, char **argv) try {
                         (unsigned long long) franken_ctrl.move_cost_rejected(),
                         franken_ctrl.cpu_model().a, franken_ctrl.cpu_model().b);
         }
-#endif
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);

@@ -392,6 +392,7 @@ void TierController::init(int32_t n_layers,
     adapt_rounds_ = 0;
     dedup_demotes_ = 0;
     cascade_promotes_ = 0;
+    kv_cascade_promotes_ = 0;
     miss_promotes_ = 0;
     move_cost_rejected_ = 0;
 }
@@ -540,6 +541,124 @@ void TierController::on_adapt_round(const std::vector<float>& usage,
                 else ++miss_promotes_;
             }
         }
+    }
+}
+
+void TierController::on_kv_evict(const std::vector<std::pair<int32_t, int32_t>>& evicted,
+                                 const std::vector<float>& usage,
+                                 const std::vector<int32_t>& primary_res) {
+    if (evicted.empty() || agents_.empty() || n_layers_ <= 0 || n_expert_ <= 0) return;
+    poll_acks();
+
+    const size_t total = size_t(n_layers_) * size_t(n_expert_);
+    const bool have_usage = (usage.size() == total);
+    const bool have_pres = (primary_res.size() == total);
+
+    // Filter to unique valid evicted pairs not already held by Primary or any Agent.
+    std::vector<uint8_t> seen(total, 0);
+    struct EvCand { float h; int32_t l; int32_t e; };
+    std::vector<EvCand> cands;
+    cands.reserve(evicted.size());
+    for (const auto& [l, e] : evicted) {
+        if (l < 0 || l >= n_layers_ || e < 0 || e >= n_expert_) continue;
+        const size_t idx = size_t(l) * size_t(n_expert_) + size_t(e);
+        if (seen[idx]) continue;
+        seen[idx] = 1;
+        if (have_pres && primary_res[idx] >= 0) continue;
+        bool on_any_agent = false;
+        for (auto* ag : agents_) {
+            if (ag != nullptr && ag->alive() &&
+                (ag->holds(l, e) || ag->has_pending_promote(l, e))) {
+                on_any_agent = true;
+                break;
+            }
+        }
+        if (on_any_agent) continue;
+        // Tier-0 experts displaced by KV growth are hotter than cold Tier-1 tail entries;
+        // when no usage table is available, give them a positive fallback heat.
+        const float h = have_usage ? usage[idx] : 1.0f;
+        cands.push_back({h, l, e});
+    }
+    if (cands.empty()) return;
+
+    std::sort(cands.begin(), cands.end(), [](const EvCand& x, const EvCand& y) {
+        if (x.h != y.h) return x.h > y.h;
+        if (x.l != y.l) return x.l < y.l;
+        return x.e < y.e;
+    });
+
+    // Cap per-agent cascade burst to avoid overflowing the SPSC control ring (256 slots,
+    // 2 messages per swap -> <= 64 ops per burst).
+    constexpr size_t kMaxBurstPerAgent = 64;
+    const size_t na = agents_.size();
+    std::vector<size_t> ops_used(na, 0);
+
+    // Build coldest resident victim lists per agent (only used when free slots run out).
+    struct Victim { float h; int32_t l; int32_t e; };
+    std::vector<std::vector<Victim>> victims(na);
+    std::vector<size_t> victim_cur(na, 0);
+    std::vector<size_t> free_slots(na, 0);
+    for (size_t a = 0; a < na; ++a) {
+        auto* ag = agents_[a];
+        if (ag == nullptr || !ag->alive()) continue;
+        const size_t occ = size_t(ag->resident()) + ag->pending_promote_count();
+        const size_t cap = size_t(ag->allocated_slots());
+        free_slots[a] = cap > occ ? (cap - occ) : 0;
+        const auto& rt = ag->resident_table();
+        if (rt.size() == total) {
+            victims[a].reserve(size_t(ag->resident()));
+            for (int32_t l = 0; l < n_layers_; ++l) {
+                for (int32_t e = 0; e < n_expert_; ++e) {
+                    const size_t idx = size_t(l) * size_t(n_expert_) + size_t(e);
+                    if (rt[idx] != 0) {
+                        const float vh = have_usage ? usage[idx] : 0.0f;
+                        victims[a].push_back({vh, l, e});
+                    }
+                }
+            }
+            std::sort(victims[a].begin(), victims[a].end(), [](const Victim& x, const Victim& y) {
+                if (x.h != y.h) return x.h < y.h;
+                if (x.l != y.l) return x.l < y.l;
+                return x.e < y.e;
+            });
+        }
+    }
+
+    for (const EvCand& c : cands) {
+        for (size_t a = 0; a < na; ++a) {
+            auto* ag = agents_[a];
+            if (ag == nullptr || !ag->alive() || ops_used[a] >= kMaxBurstPerAgent) continue;
+
+            if (free_slots[a] > 0) {
+                if (ag->send_promote(c.l, c.e)) {
+                    --free_slots[a];
+                    ++ops_used[a];
+                    ++cascade_promotes_;
+                    ++kv_cascade_promotes_;
+                    break;
+                }
+                continue;
+            }
+
+            // No free slot: replace a strictly colder resident expert on this agent.
+            while (victim_cur[a] < victims[a].size()) {
+                const Victim& v = victims[a][victim_cur[a]];
+                if (!ag->holds(v.l, v.e)) {
+                    ++victim_cur[a];
+                    continue;
+                }
+                if (c.h <= v.h) break;  // remaining victims are at least as hot
+                ++victim_cur[a];
+                if (ag->send_demote(v.l, v.e) && ag->send_promote(c.l, c.e)) {
+                    ++ops_used[a];
+                    ++cascade_promotes_;
+                    ++kv_cascade_promotes_;
+                    goto placed_next_cand;
+                }
+                break;
+            }
+        }
+    placed_next_cand:;
     }
 }
 

@@ -7,10 +7,8 @@
 #include "strata/core/conversation_memory.hpp"   // #5519: zfs_arc_reclaimable_bytes (the shared reader)
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/peer_experts.hpp"
-#if defined(__linux__)
 #include "franken/primary/agent_tier.hpp"
 #include "franken/control/tier_controller.hpp"
-#endif
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
@@ -2501,7 +2499,6 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             }
     }
 
-#if defined(__linux__)
     int32_t franken_owner[32];
     const bool use_franken = !d.franken_agents.empty() && k <= 32;
     if (use_franken) {
@@ -2539,7 +2536,6 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             }
         }
     }
-#endif
 
     for (int64_t i = 0; i < k; ++i) {
         const int64_t e = ids[i];
@@ -2550,13 +2546,11 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             d.fail_expert = e;
             return;
         }
-#if defined(__linux__)
         if (use_franken && franken_owner[i] >= 0) {
             ++d.offload_entries;
             ++d.franken_agent_entries;
             continue;
         }
-#endif
         const uint8_t* b = d.src->blob(d.layers, e);
         if (b == nullptr) {
             // The one failure the loop cannot see.  Leaving `out` at its previous contents would feed the NEXT
@@ -2609,7 +2603,6 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
     }
-#if defined(__linux__)
     if (use_franken) {
         std::vector<int32_t> salvaged;
         for (auto* ag : d.franken_agents) {
@@ -2647,7 +2640,6 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             }
         }
     }
-#endif
     ++d.layers;
     d.experts += k;
 }
@@ -2705,7 +2697,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe, 2 peer/remote, 3 franken agent
-#if defined(__linux__)
     int32_t franken_owner[kMaxWindowEntries];
     const bool use_franken = !d.franken_agents.empty();
     if (use_franken) {
@@ -2719,9 +2710,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         return -1;
     };
-#else
-    auto franken_find = [&](int32_t) -> int32_t { return -1; };
-#endif
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
@@ -2790,9 +2778,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
                     kind[i] = kd;
-#if defined(__linux__)
                     if (kd == 3) franken_owner[i] = fa;
-#endif
                 }
             if (kd != 0) continue;                 // the VRAM groups first; the PCIe groups below
             P.ptr[groups] = ptr;
@@ -2841,9 +2827,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t fa = franken_find(e);
                 if (fa >= 0) {
                     kind[i] = 3;
-#if defined(__linux__)
                     franken_owner[i] = fa;
-#endif
                 } else {
                     kind[i] = -1;
                 }
@@ -2852,11 +2836,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
     }
-#if defined(__linux__)
     if (use_franken) {
         int32_t fkind[kMaxWindowEntries];
         const bool single_agent = d.franken_agents.size() == 1;
+#if defined(STRATA_HAVE_Q4S)
+        const bool layer_q8_1_ok = native && !lay.sk && !lay.fmt[(size_t) d.layers].had_gu;
+#else
         const bool layer_q8_1_ok = native && !lay.fmt[(size_t) d.layers].had_gu;
+#endif
         int32_t cur_cpu_distinct = 0;
         for (int64_t i = 0; i < n; ++i) {
             if (kind[i] != -1) continue;
@@ -2909,7 +2896,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
     }
-#endif
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
@@ -2938,9 +2924,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     for (int64_t i = 0; i < n; ++i)
         if (kind[i] < 0) { any_cpu = true; break; }
     const auto c1 = std::chrono::steady_clock::now();
-#if defined(__linux__)
     bool tok_quantized[MAXT] = {};
-#endif
     if (any_cpu) {
         // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
         const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();
@@ -2952,9 +2936,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
             else
                 act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
-#if defined(__linux__)
             tok_quantized[(size_t) t] = true;
-#endif
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
@@ -3039,13 +3021,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
     }
-#if defined(__linux__)
     if (use_franken && d.franken_controller != nullptr && njobs > 0) {
         const double cpu_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c3).count();
         d.franken_controller->observe_cpu(njobs, cpu_ms);
     }
-#endif
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r)
@@ -3063,7 +3043,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return;
         }
     }
-#if defined(__linux__)
     if (use_franken) {
         static thread_local std::vector<int32_t> salvaged;
         salvaged.clear();
@@ -3141,7 +3120,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             d.multi_entries += (int64_t) salvaged.size();
         }
     }
-#endif
     const auto c4 = std::chrono::steady_clock::now();
     pt("ran");
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

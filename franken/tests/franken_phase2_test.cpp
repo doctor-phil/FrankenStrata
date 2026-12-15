@@ -15,6 +15,7 @@
 #include "franken/agent/agent_loop.hpp"
 #include "franken/control/tier_controller.hpp"
 #include "franken/primary/agent_tier.hpp"
+#include "franken/primary/engine_adapter.hpp"
 #include "franken/profiler/hw_profile.hpp"
 
 #include <algorithm>
@@ -24,9 +25,13 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
+#include <vector>
+
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
-#include <vector>
+#endif
 
 #define FRANKEN_CHECK(cond)                                                            \
     do {                                                                               \
@@ -98,7 +103,8 @@ void test_hw_profile_json_roundtrip() {
     p.gpus.push_back(g0);
     p.gpus.push_back(g1);
 
-    const std::string path = "/tmp/franken_p2_test_hw_" + std::to_string(::getpid()) + ".json";
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("franken_p2_test_hw_" + std::to_string(fi::current_pid()) + ".json")).string();
     std::string err;
     assert(pr::save_hw_profile(path, p, err));
 
@@ -212,7 +218,7 @@ public:
     }
 
     bool promote(int32_t layer, int32_t expert, std::string& err) override {
-        if (promote_delay_us_ > 0) ::usleep(promote_delay_us_);
+        if (promote_delay_us_ > 0) fi::sleep_us(promote_delay_us_);
         const size_t idx = size_t(layer) * size_t(g_.n_expert) + size_t(expert);
         if (slot_of_[idx] >= 0) return true;
         if (!free_slots_.empty()) {
@@ -270,7 +276,7 @@ private:
 };
 
 void test_promote_demote_resync_over_shm() {
-    const std::string shm_name = "/franken_p2_dyn_" + std::to_string(::getpid());
+    const std::string shm_name = "/fk_p2_dyn_" + std::to_string(fi::current_pid() % 100000ull);
     fw::Geometry g{};
     g.n_layers = 4;
     g.n_expert = 16;
@@ -282,9 +288,7 @@ void test_promote_demote_resync_over_shm() {
     g.pack.experts_bin_size = 4 * 16 * 1024;
     std::vector<uint64_t> blobs(size_t(g.n_layers), 1024);
 
-    const pid_t pid = ::fork();
-    assert(pid >= 0);
-    if (pid == 0) {
+    auto run_agent = [&]() -> bool {
         // 4-slot agent with 25 ms promote delay so we can assert un-acked PROMOTE stays non-routable.
         MockDynamicCpuBackend backend(/*cap_slots=*/4, /*promote_delay_us=*/25000);
         fa::AgentLoopConfig cfg{};
@@ -293,9 +297,17 @@ void test_promote_demote_resync_over_shm() {
         cfg.verbose = false;
         fa::AgentLoopStats stats{};
         std::string aerr;
-        const bool ok = fa::run_agent_loop(cfg, backend, stats, aerr);
-        _exit(ok ? 0 : 1);
-    }
+        return fa::run_agent_loop(cfg, backend, stats, aerr);
+    };
+
+#if !defined(_WIN32)
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) _exit(run_agent() ? 0 : 1);
+#else
+    bool agent_ok = false;
+    std::thread agent_thread([&] { agent_ok = run_agent(); });
+#endif
 
     fp::AgentSpec spec{shm_name, 4};
     std::vector<std::pair<int32_t, int32_t>> ranked = {{0, 0}, {0, 1}, {0, 2}, {0, 3}};
@@ -322,7 +334,7 @@ void test_promote_demote_resync_over_shm() {
     while (!tier.holds(0, 4)) {
         assert(fi::now_ns() - t0 < 2000000000ull);
         assert(tier.poll_control_acks());
-        ::usleep(5000);
+        fi::sleep_us(5000);
     }
     assert(tier.holds(0, 4));
     assert(!tier.has_pending_promote(0, 4));
@@ -349,9 +361,14 @@ void test_promote_demote_resync_over_shm() {
     assert(tier.holds(0, 0) && !tier.holds(0, 1) && tier.holds(0, 2) && tier.holds(0, 3) && tier.holds(0, 4));
 
     tier.close();
+#if !defined(_WIN32)
     int status = 0;
     assert(::waitpid(pid, &status, 0) == pid);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#else
+    agent_thread.join();
+    assert(agent_ok);
+#endif
     std::printf("[PASS] test_promote_demote_resync_over_shm\n");
 }
 
@@ -534,6 +551,116 @@ void test_cost_model_cold_start_spike_resilience() {
     std::printf("[PASS] test_cost_model_cold_start_spike_resilience\n");
 }
 
+void test_elastic_kv_eviction_cascade() {
+    const std::string shm_name = "/fk_p2_kv_" + std::to_string(fi::current_pid() % 100000ull);
+    fw::Geometry g{};
+    g.n_layers = 2;
+    g.n_expert = 12;
+    g.k = 4;
+    g.n_embd = 64;
+    g.max_tokens = fw::kDefaultMaxTokens;
+    g.max_entries = fw::kDefaultMaxEntries;
+    g.pack.format = uint32_t(fw::PackFormat::ExpertsBin);
+    g.pack.experts_bin_size = 2 * 12 * 1024;
+    std::vector<uint64_t> blobs(size_t(g.n_layers), 1024);
+
+    auto run_agent = [&]() -> bool {
+        MockDynamicCpuBackend backend(/*cap_slots=*/4, /*promote_delay_us=*/5000);
+        fa::AgentLoopConfig cfg{};
+        cfg.shm_name = shm_name;
+        cfg.attach_timeout_ms = 5000;
+        cfg.verbose = false;
+        fa::AgentLoopStats stats{};
+        std::string aerr;
+        return fa::run_agent_loop(cfg, backend, stats, aerr);
+    };
+
+#if !defined(_WIN32)
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) _exit(run_agent() ? 0 : 1);
+#else
+    bool agent_ok = false;
+    std::thread agent_thread([&] { agent_ok = run_agent(); });
+#endif
+
+    // Primary initially claims (0, 0) and (0, 1); Agent receives 4 slots {(0,2),(0,3),(0,4),(0,5)}.
+    std::vector<uint8_t> claimed(size_t(g.n_layers * g.n_expert), 0);
+    claimed[0] = 1;
+    claimed[1] = 1;
+    std::vector<std::pair<int32_t, int32_t>> ranked = {
+        {0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}
+    };
+
+    fp::EngineAdapter adapter;
+    fp::EngineAdapterConfig cfg{};
+    cfg.agent_specs = {shm_name + ",slots=4"};
+    cfg.cost_model = false;
+    cfg.adapt_swaps = 4;
+    cfg.deadline_ms = 100.0;
+    cfg.hello_timeout_ms = 5000;
+    cfg.open_timeout_ms = 5000;
+
+    std::string err;
+    assert(adapter.open_agents(cfg, g, blobs, ranked, claimed, err));
+    assert(adapter.active() && adapter.agent_count() == 1);
+    fp::AgentTier* ag = adapter.raw_agents()[0];
+    assert(ag->resident() == 4);
+    assert(ag->holds(0, 2) && ag->holds(0, 3) && ag->holds(0, 4) && ag->holds(0, 5));
+
+    // Simulate elastic KV growth evicting Tier-0 experts (0, 0) [heat=9.0] and (0, 1) [heat=7.0].
+    // Agent holds (0,2)=6.0, (0,3)=5.0, (0,4)=0.5 (cold), (0,5)=0.2 (coldest).
+    std::vector<float> usage(size_t(g.n_layers * g.n_expert), 0.0f);
+    usage[0] = 9.0f;
+    usage[1] = 7.0f;
+    usage[2] = 6.0f;
+    usage[3] = 5.0f;
+    usage[4] = 0.5f;
+    usage[5] = 0.2f;
+    std::vector<int32_t> primary_res(size_t(g.n_layers * g.n_expert), -1);  // (0,0) and (0,1) now evicted
+
+    adapter.on_kv_evict({{0, 0}, {0, 1}}, usage, primary_res);
+    assert(adapter.controller().kv_cascade_promotes() == 2);
+
+    // Wait for async PROMOTE_ACKs and verify residency invariants:
+    // coldest (0,4) and (0,5) demoted; KV-evicted (0,0) and (0,1) now resident on Agent.
+    const uint64_t tw = fi::now_ns();
+    while (!ag->holds(0, 0) || !ag->holds(0, 1)) {
+        assert(fi::now_ns() - tw < 2000000000ull);
+        adapter.poll_acks();
+        fi::sleep_us(2000);
+    }
+    assert(ag->resident() == 4);
+    assert(ag->holds(0, 0) && ag->holds(0, 1) && ag->holds(0, 2) && ag->holds(0, 3));
+    assert(!ag->holds(0, 4) && !ag->holds(0, 5));
+
+    // Verify EngineAdapter::dispatch_layer + finish_and_salvage serves the cascaded experts!
+    std::vector<float> x(size_t(g.n_embd), 1.0f);
+    std::vector<float> out(size_t(g.k * g.n_embd), 0.0f);
+    int32_t ids[4] = {0, 1, 2, 7};
+    int32_t kind[4] = {-1, -1, -1, -1};
+    const int32_t launched = adapter.dispatch_layer(0, x.data(), ids, 1, 4, kind, /*allow_q8_1=*/false);
+    assert(launched == 3);
+    assert(kind[0] == 3 && kind[1] == 3 && kind[2] == 3 && kind[3] == -1);
+    std::vector<int32_t> salvaged;
+    assert(adapter.finish_and_salvage(out.data(), salvaged));
+    assert(salvaged.empty());
+    assert(std::fabs(out[0 * g.n_embd] - 1.0f) < 1e-6f);
+    assert(std::fabs(out[1 * g.n_embd] - 2.0f) < 1e-6f);
+    assert(std::fabs(out[2 * g.n_embd] - 3.0f) < 1e-6f);
+
+    adapter.close();
+#if !defined(_WIN32)
+    int status = 0;
+    assert(::waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#else
+    agent_thread.join();
+    assert(agent_ok);
+#endif
+    std::printf("[PASS] test_elastic_kv_eviction_cascade\n");
+}
+
 }  // namespace
 
 int main() {
@@ -543,6 +670,7 @@ int main() {
     test_cascade_swap_planner();
     test_online_cost_model_gating();
     test_cost_model_cold_start_spike_resilience();
+    test_elastic_kv_eviction_cascade();
     std::printf("ALL franken_phase2_test CHECKS PASSED\n");
     return 0;
 }

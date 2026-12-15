@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <unistd.h>
 
 namespace franken {
 namespace primary {
@@ -280,7 +279,7 @@ bool AgentTier::resync(uint32_t timeout_ms) {
                 return false;
             }
         }
-        ::usleep(1000);
+        fi::sleep_us(1000);
     }
     return false;
 }
@@ -373,7 +372,7 @@ bool AgentTier::open(const AgentSpec& spec,
             close();
             return false;
         }
-        ::usleep(5000);
+        fi::sleep_us(5000);
     }
 
     max_tokens_ = std::min(geom_.max_tokens, caps_.max_tokens_per_window);
@@ -484,7 +483,7 @@ bool AgentTier::open(const AgentSpec& spec,
             close();
             return false;
         }
-        ::usleep(5000);
+        fi::sleep_us(5000);
     }
 
     // 4. Install resident bitmap from OPEN_ACK and mark those experts claimed.
@@ -531,7 +530,7 @@ void AgentTier::close() {
                     uint32_t(fw::AgentState::Dead)) {
                     break;
                 }
-                ::usleep(2000);
+                fi::sleep_us(2000);
             }
         }
         seg_.close();

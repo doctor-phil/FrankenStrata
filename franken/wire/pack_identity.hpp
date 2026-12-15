@@ -26,6 +26,9 @@ inline bool compute_pack_identity(const std::string& pack_dir,
     out = wire::PackIdentity{};
     namespace fs = std::filesystem;
     std::error_code ec;
+    if (!pack_dir.empty() && fs::is_regular_file(fs::path(pack_dir), ec) && !ec) {
+        return compute_single_file_identity(pack_dir, out, err);
+    }
     const fs::path experts_bin = fs::path(pack_dir) / "experts.bin";
     if (fs::exists(experts_bin, ec) && !ec) {
         const uint64_t sz = fs::file_size(experts_bin, ec);

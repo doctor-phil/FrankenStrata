@@ -11,18 +11,20 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/strata_reader.hpp"
+#include "strata/core/q4s_header.hpp"
+#endif
 
 #include <algorithm>
-#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -33,25 +35,6 @@ namespace fw = franken::wire;
 namespace fi = franken::ipc;
 namespace fa = franken::agent;
 namespace cpu = strata::kernels::cpu;
-
-bool pread_exact(int fd, void* dst, size_t n, uint64_t off, std::string& err) {
-    auto* out = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < n) {
-        const ssize_t r = ::pread(fd, out + done, n - done, off_t(off + done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            err = std::string("pread failed: ") + std::strerror(errno);
-            return false;
-        }
-        if (r == 0) {
-            err = "unexpected EOF in pread";
-            return false;
-        }
-        done += size_t(r);
-    }
-    return true;
-}
 
 class CpuAgentBackend final : public fa::AgentBackend {
 public:
@@ -81,47 +64,91 @@ public:
                 return false;
             }
         }
-        if (!fi::compute_pack_identity(pack_dir_, native_gguf_, lay, out_pack, err)) {
-            return false;
-        }
-
-        // Open backing file(s): experts.bin if present, else GGUF shards.
-        const std::filesystem::path exp_path = std::filesystem::path(pack_dir_) / "experts.bin";
-        std::error_code ec;
-        if (std::filesystem::exists(exp_path, ec) && !ec) {
-            experts_bin_fd_ = ::open(exp_path.c_str(), O_RDONLY | O_CLOEXEC);
-            if (experts_bin_fd_ < 0) {
-                err = "cannot open " + exp_path.string() + ": " + std::strerror(errno);
-                return false;
-            }
-        } else {
-            if (!lay.native || native_gguf_.empty()) {
-                err = "CpuAgentBackend: missing experts.bin and no --native GGUF shard given";
-                return false;
-            }
-            const std::filesystem::path shard1(native_gguf_);
-            const std::filesystem::path shard_dir = shard1.parent_path();
-            role_fd_.assign(size_t(3 * g.n_layers), -1);
-            for (int32_t l = 0; l < g.n_layers; ++l) {
-                for (int r = 0; r < 3; ++r) {
-                    const size_t idx = size_t(3 * l + r);
-                    std::filesystem::path p = shard1;
-                    if (idx < lay.gguf_file.size() && !lay.gguf_file[idx].empty()) {
-                        p = shard_dir.empty() ? std::filesystem::path(lay.gguf_file[idx])
-                                              : (shard_dir / lay.gguf_file[idx]);
+#if defined(STRATA_HAVE_Q4S)
+        if (lay.sk) {
+            std::string q4s_path;
+            if (native_gguf_.size() >= 7 && native_gguf_.compare(native_gguf_.size() - 7, 7, ".strata") == 0) {
+                q4s_path = native_gguf_;
+            } else if (!native_gguf_.empty()) {
+                try {
+                    strata::GgufFile head(native_gguf_);
+                    if (const auto* kv = head.get("qwen4exp.strata_experts");
+                        kv != nullptr && kv->type == strata::MetaType::STRING && !kv->s.empty()) {
+                        std::filesystem::path rp(kv->s);
+                        if (rp.is_relative()) rp = std::filesystem::path(native_gguf_).parent_path() / rp;
+                        q4s_path = rp.string();
                     }
-                    const std::string ps = p.string();
-                    auto it = shard_fds_.find(ps);
-                    if (it == shard_fds_.end()) {
-                        const int fd = ::open(ps.c_str(), O_RDONLY | O_CLOEXEC);
-                        if (fd < 0) {
-                            err = "cannot open GGUF shard " + ps + ": " + std::strerror(errno);
-                            return false;
+                } catch (const std::exception& ex) {
+                    err = std::string("CpuAgentBackend: cannot read GGUF metadata: ") + ex.what();
+                    return false;
+                }
+            }
+            if (q4s_path.empty()) {
+                err = "CpuAgentBackend: v6 Q4S pack requires --native GGUF with qwen4exp.strata_experts (or .strata path)";
+                return false;
+            }
+            if (!fi::compute_single_file_identity(q4s_path, out_pack, err)) return false;
+            strata::artifact::StrataFileReader rd;
+            if (!rd.open(q4s_path, err)) return false;
+            const auto& dir = rd.expert_directory();
+            const size_t n_all = size_t(g.n_layers) * size_t(g.n_expert);
+            if (dir.size() != n_all || lay.q4s_meta.size() != n_all) {
+                err = "CpuAgentBackend: Q4S expert directory / layout size mismatch";
+                return false;
+            }
+            q4s_sec4_off_ = rd.header().sections[4].file_offset;
+            q4s_headers_.resize(n_all);
+            q4s_body_off_.resize(n_all);
+            q4s_body_bytes_.resize(n_all);
+            for (int32_t l = 0; l < g.n_layers; ++l) {
+                for (int32_t e = 0; e < g.n_expert; ++e) {
+                    const size_t idx = size_t(l) * size_t(g.n_expert) + size_t(e);
+                    q4s_headers_[idx] = strata::core::make_q4s_blob_header(
+                        lay.q4s_meta[idx], uint32_t(l), uint32_t(e));
+                    q4s_body_off_[idx] = dir[idx].body_offset;
+                    q4s_body_bytes_[idx] = dir[idx].body_bytes;
+                }
+            }
+            if (!q4s_file_.open(q4s_path, err)) return false;
+        } else
+#endif
+        {
+            if (!fi::compute_pack_identity(pack_dir_, native_gguf_, lay, out_pack, err)) {
+                return false;
+            }
+
+            // Open backing file(s): experts.bin if present, else GGUF shards.
+            const std::filesystem::path exp_path = std::filesystem::path(pack_dir_) / "experts.bin";
+            std::error_code ec;
+            if (std::filesystem::exists(exp_path, ec) && !ec) {
+                if (!experts_bin_.open(exp_path.string(), err)) return false;
+            } else {
+                if (!lay.native || native_gguf_.empty()) {
+                    err = "CpuAgentBackend: missing experts.bin and no --native GGUF shard given";
+                    return false;
+                }
+                const std::filesystem::path shard1(native_gguf_);
+                const std::filesystem::path shard_dir = shard1.parent_path();
+                role_reader_.assign(size_t(3 * g.n_layers), nullptr);
+                for (int32_t l = 0; l < g.n_layers; ++l) {
+                    for (int r = 0; r < 3; ++r) {
+                        const size_t idx = size_t(3 * l + r);
+                        std::filesystem::path p = shard1;
+                        if (idx < lay.gguf_file.size() && !lay.gguf_file[idx].empty()) {
+                            p = shard_dir.empty() ? std::filesystem::path(lay.gguf_file[idx])
+                                                  : (shard_dir / lay.gguf_file[idx]);
                         }
-                        shard_fds_[ps] = fd;
-                        role_fd_[idx] = fd;
-                    } else {
-                        role_fd_[idx] = it->second;
+                        const std::string ps = p.string();
+                        auto it = shard_readers_.find(ps);
+                        if (it == shard_readers_.end()) {
+                            auto fr = std::make_unique<fi::FileReader>();
+                            if (!fr->open(ps, err)) return false;
+                            fi::FileReader* raw = fr.get();
+                            shard_readers_[ps] = std::move(fr);
+                            role_reader_[idx] = raw;
+                        } else {
+                            role_reader_[idx] = it->second.get();
+                        }
                     }
                 }
             }
@@ -335,24 +362,34 @@ public:
         blobs_.clear();
         slot_of_.clear();
         free_slots_.clear();
-        if (experts_bin_fd_ >= 0) {
-            ::close(experts_bin_fd_);
-            experts_bin_fd_ = -1;
-        }
-        for (auto& kv : shard_fds_) {
-            if (kv.second >= 0) ::close(kv.second);
-        }
-        shard_fds_.clear();
-        role_fd_.clear();
+        experts_bin_.close();
+#if defined(STRATA_HAVE_Q4S)
+        q4s_file_.close();
+        q4s_headers_.clear();
+        q4s_body_off_.clear();
+        q4s_body_bytes_.clear();
+#endif
+        shard_readers_.clear();
+        role_reader_.clear();
     }
 
 private:
     bool read_blob(int32_t l, int32_t e, std::vector<uint8_t>& buf, std::string& err) const {
         const cpu::ExpertLayout& lay = cpu::expert_layout();
+#if defined(STRATA_HAVE_Q4S)
+        if (lay.sk && q4s_file_.is_open()) {
+            const size_t idx = size_t(l) * size_t(g_.n_expert) + size_t(e);
+            const size_t body_n = size_t(q4s_body_bytes_[idx]);
+            buf.resize(strata::core::kQ4sHeaderBytes + body_n);
+            std::memcpy(buf.data(), &q4s_headers_[idx], strata::core::kQ4sHeaderBytes);
+            return q4s_file_.pread_exact(buf.data() + strata::core::kQ4sHeaderBytes,
+                                         body_n, q4s_sec4_off_ + q4s_body_off_[idx], err);
+        }
+#endif
         const size_t bb = size_t(lay.blob_bytes(l));
         buf.resize(bb);
-        if (experts_bin_fd_ >= 0) {
-            return pread_exact(experts_bin_fd_, buf.data(), bb, lay.blob_offset(l, e), err);
+        if (experts_bin_.is_open()) {
+            return experts_bin_.pread_exact(buf.data(), bb, lay.blob_offset(l, e), err);
         }
         const cpu::NativeFmt& fm = lay.fmt[size_t(l)];
         const uint64_t per[3] = {fm.up_off, fm.up_off, uint64_t(bb) - fm.down_off};
@@ -360,7 +397,7 @@ private:
         for (int r = 0; r < 3; ++r) {
             const size_t ri = size_t(3 * l + r);
             const uint64_t off = lay.gguf_off[ri] + per[r] * uint64_t(e);
-            if (!pread_exact(role_fd_[ri], buf.data() + at[r], size_t(per[r]), off, err)) {
+            if (!role_reader_[ri]->pread_exact(buf.data() + at[r], size_t(per[r]), off, err)) {
                 return false;
             }
         }
@@ -372,9 +409,16 @@ private:
     uint32_t max_slots_ = 0;
     int threads_ = 0;
     fw::Geometry g_{};
-    int experts_bin_fd_ = -1;
-    std::unordered_map<std::string, int> shard_fds_;
-    std::vector<int> role_fd_;
+    fi::FileReader experts_bin_;
+#if defined(STRATA_HAVE_Q4S)
+    fi::FileReader q4s_file_;
+    uint64_t q4s_sec4_off_ = 0;
+    std::vector<strata::core::Q4sBlobHeader> q4s_headers_;
+    std::vector<uint64_t> q4s_body_off_;
+    std::vector<uint64_t> q4s_body_bytes_;
+#endif
+    std::unordered_map<std::string, std::unique_ptr<fi::FileReader>> shard_readers_;
+    std::vector<const fi::FileReader*> role_reader_;
     std::unique_ptr<cpu::ExpertPool> pool_;
     std::mutex res_mu_;
     std::vector<int32_t> slot_of_;

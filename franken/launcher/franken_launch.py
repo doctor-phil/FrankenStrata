@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """franken_launch.py — Unified mixed-hardware launcher and agent supervisor for FrankenStrata.
 
-Discovers AMD (HIP), Intel (SYCL), and NVIDIA (CUDA) GPUs on Linux, loads or
-generates franken-hw-profile.json, selects Primary and Agent tiers, supervises
-franken-agent-<vendor> subprocesses (native bundled binaries or strata-sycl-dev
-Docker fallback), forwards --franken-* flags to the primary engine, and guarantees
-clean process-group teardown and /dev/shm cleanup on exit or error.
+Discovers AMD (HIP), Intel (SYCL), NVIDIA (CUDA), and Apple (Metal) GPUs across
+Linux, Windows, and macOS, loads or generates franken-hw-profile.json, selects
+Primary and Agent tiers, supervises franken-agent-<vendor> subprocesses (native
+bundled binaries or strata-sycl-dev Docker fallback on Linux), forwards
+--franken-* flags to the primary engine (Flash-Next, Qwen4 q4_lite, or Ling-3.2),
+and guarantees clean teardown and shm cleanup on exit or error.
 """
 
 from __future__ import annotations
@@ -125,12 +126,252 @@ def _read_kfd_gpu_vram(kfd_nodes: Path) -> list[tuple[str, int]]:
     return out
 
 
+def _is_windows(platform_override: str | None = None) -> bool:
+    return (platform_override or sys.platform).startswith("win")
+
+
+def _is_macos(platform_override: str | None = None) -> bool:
+    return (platform_override or sys.platform) == "darwin"
+
+
+def _exe_name(base: str, platform_override: str | None = None) -> str:
+    if _is_windows(platform_override) and not base.lower().endswith(".exe"):
+        return base + ".exe"
+    return base
+
+
+def _parse_vram_text(raw: str) -> int:
+    """Parses strings like '24 GB', '32768 MB', or '25769803776' into bytes."""
+    txt = str(raw or "").strip()
+    if not txt:
+        return 0
+    parts = txt.split()
+    try:
+        val = float(parts[0].replace(",", ""))
+    except ValueError:
+        return 0
+    unit = parts[1].upper() if len(parts) > 1 else ""
+    if unit in ("TB", "TIB"):
+        return int(val * (1024 ** 4))
+    if unit in ("GB", "GIB"):
+        return int(val * (1024 ** 3))
+    if unit in ("MB", "MIB"):
+        return int(val * (1024 ** 2))
+    if unit in ("KB", "KIB"):
+        return int(val * 1024)
+    return int(val)
+
+
+def _discover_gpus_windows(
+    nvidia_smi_rows: Sequence[str] | None = None,
+    strata_device_json: str | None = None,
+    win32_controllers: Sequence[dict] | None = None,
+) -> list[DiscoveredGpu]:
+    """Discovers CUDA, HIP, and SYCL GPUs on Windows via nvidia-smi, strata-device.exe, and CIM."""
+    gpus: list[DiscoveredGpu] = []
+    vendor_counts = {"hip": 0, "sycl": 0, "cuda": 0}
+
+    # 1. nvidia-smi (most accurate NVIDIA VRAM & index)
+    nv_rows: list[str] = []
+    if nvidia_smi_rows is not None:
+        nv_rows = list(nvidia_smi_rows)
+    elif shutil.which("nvidia-smi"):
+        try:
+            r = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            if r.returncode == 0:
+                nv_rows = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        except OSError:
+            pass
+
+    for row in nv_rows:
+        parts = [p.strip() for p in row.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            n_idx = int(parts[0])
+            n_vram = int(float(parts[2])) * (1024 * 1024)
+        except ValueError:
+            continue
+        gpus.append(DiscoveredGpu(
+            vendor="cuda", index=n_idx, name=parts[1], vram_bytes=n_vram,
+            driver="nvidia", discrete=True,
+        ))
+        vendor_counts["cuda"] = max(vendor_counts["cuda"], n_idx + 1)
+
+    # 2. strata-device.exe --list-devices (if present or injected)
+    sd_raw = strata_device_json
+    if sd_raw is None:
+        sd_exe = shutil.which("strata-device.exe") or shutil.which("strata-device")
+        if sd_exe:
+            try:
+                r = subprocess.run([sd_exe, "--list-devices"], capture_output=True, text=True, timeout=5, check=False)
+                if r.returncode == 0:
+                    sd_raw = r.stdout.strip()
+            except OSError:
+                pass
+    if sd_raw:
+        try:
+            parsed = json.loads(sd_raw)
+            items = parsed.get("devices", parsed) if isinstance(parsed, dict) else parsed
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    v = str(item.get("backend") or item.get("vendor") or "").lower()
+                    if v in ("amd", "rocm"):
+                        v = "hip"
+                    elif v in ("intel", "oneapi", "level_zero"):
+                        v = "sycl"
+                    elif v in ("nvidia",):
+                        v = "cuda"
+                    if v not in ("cuda", "hip", "sycl"):
+                        continue
+                    idx = int(item.get("index", vendor_counts[v]))
+                    if any(g.vendor == v and g.index == idx for g in gpus):
+                        continue
+                    vram = int(item.get("vram_bytes") or 0)
+                    if vram == 0 and item.get("vram_mib"):
+                        vram = int(float(item["vram_mib"]) * 1024 * 1024)
+                    name = str(item.get("name") or f"{v.upper()} GPU {idx}")
+                    gpus.append(DiscoveredGpu(
+                        vendor=v, index=idx, name=name, vram_bytes=vram,
+                        driver=str(item.get("driver") or v),
+                        pci_id=str(item.get("pci_id") or ""),
+                        discrete=bool(item.get("discrete", vram == 0 or vram >= (2 << 30))),
+                    ))
+                    vendor_counts[v] = max(vendor_counts[v], idx + 1)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    # 3. PowerShell/CIM Win32_VideoController fallback (fills AMD / Intel / remaining GPUs)
+    controllers: list[dict] = []
+    if win32_controllers is not None:
+        controllers = list(win32_controllers)
+    else:
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if ps:
+            try:
+                r = subprocess.run(
+                    [ps, "-NoProfile", "-Command",
+                     "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,PNPDeviceID | ConvertTo-Json -Compress"],
+                    capture_output=True, text=True, timeout=6, check=False,
+                )
+                if r.returncode == 0 and r.stdout.strip():
+                    data = json.loads(r.stdout.strip())
+                    controllers = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    for ctrl in controllers:
+        if not isinstance(ctrl, dict):
+            continue
+        name = str(ctrl.get("Name") or "").strip()
+        pnp = str(ctrl.get("PNPDeviceID") or "").upper()
+        low = name.lower()
+        v = ""
+        if "VEN_10DE" in pnp or "nvidia" in low:
+            v = "cuda"
+        elif "VEN_1002" in pnp or "amd" in low or "radeon" in low:
+            v = "hip"
+        elif "VEN_8086" in pnp or "intel" in low:
+            v = "sycl"
+        if not v:
+            continue
+        # Avoid duplicating cards already found by nvidia-smi / strata-device.
+        if v == "cuda" and any(g.vendor == "cuda" and g.name.lower() == low for g in gpus):
+            continue
+        if any(g.vendor == v and g.name.lower() == low for g in gpus):
+            continue
+        raw_ram = ctrl.get("AdapterRAM") or 0
+        try:
+            vram = int(raw_ram)
+        except (ValueError, TypeError):
+            vram = _parse_vram_text(str(raw_ram))
+        discrete = True
+        if v == "sycl":
+            discrete = ("arc" in low) or ("b70" in low) or ("b60" in low) or ("b580" in low) or vram >= (4 << 30)
+        elif v == "hip":
+            discrete = ("radeon(tm) graphics" not in low) and (vram == 0 or vram >= (2 << 30))
+        idx = vendor_counts[v]
+        vendor_counts[v] += 1
+        gpus.append(DiscoveredGpu(
+            vendor=v, index=idx, name=name or f"{v.upper()} GPU {idx}",
+            vram_bytes=vram, driver=v, pci_id=pnp, discrete=discrete,
+        ))
+
+    return gpus
+
+
+def _discover_gpus_macos(macos_displays_json: str | None = None) -> list[DiscoveredGpu]:
+    """Discovers Apple Metal / discrete GPUs on macOS via system_profiler SPDisplaysDataType."""
+    raw = macos_displays_json
+    if raw is None and shutil.which("system_profiler"):
+        try:
+            r = subprocess.run(
+                ["system_profiler", "SPDisplaysDataType", "-json"],
+                capture_output=True, text=True, timeout=8, check=False,
+            )
+            if r.returncode == 0:
+                raw = r.stdout
+        except OSError:
+            pass
+    if not raw:
+        return []
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+
+    gpus: list[DiscoveredGpu] = []
+    counts = {"metal": 0, "hip": 0}
+    for item in data.get("SPDisplaysDataType", []) or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("sppci_model") or item.get("_name") or "Apple GPU").strip()
+        vendor_str = str(item.get("spdisplays_vendor") or "").lower()
+        low = name.lower()
+        vram = _parse_vram_text(item.get("spdisplays_vram") or item.get("spdisplays_vram_shared") or "")
+        if "apple" in vendor_str or "apple" in low or "metal" in str(item.get("spdisplays_mtlgpufamilysupport") or "").lower():
+            idx = counts["metal"]
+            counts["metal"] += 1
+            gpus.append(DiscoveredGpu(
+                vendor="metal", index=idx, name=name, vram_bytes=vram,
+                driver="metal", discrete=True,
+            ))
+        elif "amd" in vendor_str or "radeon" in low:
+            idx = counts["hip"]
+            counts["hip"] += 1
+            gpus.append(DiscoveredGpu(
+                vendor="hip", index=idx, name=name, vram_bytes=vram,
+                driver="metal", discrete=True,
+            ))
+    return gpus
+
+
 def discover_gpus(
     sysfs_drm: Path | str = "/sys/class/drm",
     kfd_nodes: Path | str = "/sys/class/kfd/kfd/topology/nodes",
     nvidia_smi_rows: Sequence[str] | None = None,
+    *,
+    platform_override: str | None = None,
+    strata_device_json: str | None = None,
+    win32_controllers: Sequence[dict] | None = None,
+    macos_displays_json: str | None = None,
 ) -> list[DiscoveredGpu]:
-    """Discovers AMD (hip), Intel (sycl), and NVIDIA (cuda) GPUs on Linux."""
+    """Discovers AMD (hip), Intel (sycl), NVIDIA (cuda), and Apple (metal) GPUs across OSes."""
+    if _is_windows(platform_override):
+        return _discover_gpus_windows(
+            nvidia_smi_rows=nvidia_smi_rows,
+            strata_device_json=strata_device_json,
+            win32_controllers=win32_controllers,
+        )
+    if _is_macos(platform_override):
+        return _discover_gpus_macos(macos_displays_json=macos_displays_json)
+
     drm_root = Path(sysfs_drm)
     kfd_root = Path(kfd_nodes)
     kfd_gpus = _read_kfd_gpu_vram(kfd_root)
@@ -298,7 +539,7 @@ def select_tier_plan(
                           cost_model=cost_model, adapt_swaps=adapt_swaps, deadline_ms=deadline_ms)
 
     prof_t4, prof_slots = _load_profile_scores(profile_path)
-    vendor_rank = {"cuda": 0, "hip": 1, "sycl": 2}
+    vendor_rank = {"cuda": 0, "hip": 1, "metal": 2, "sycl": 3}
     # Only rank by profiled T(4) when every candidate vendor has a measured latency;
     # agent-only profiles leave primary:0 at 0.0 ms and must not demote the primary GPU.
     use_prof_t4 = bool(candidates) and all(g.vendor in prof_t4 for g in candidates)
@@ -357,15 +598,53 @@ def _therock_env(repo_root: Path) -> dict[str, str]:
     return env
 
 
+def detect_engine_family(engine: str, passthrough: Sequence[str]) -> str:
+    """Resolves --engine auto|flash-next|q4-lite|ling32 into a concrete engine family."""
+    e = (engine or "auto").strip().lower()
+    if e in ("flash-next", "q4-lite", "ling32"):
+        return e
+    model_arg = _extract_flag(passthrough, "--model") or ""
+    pack_arg = _extract_flag(passthrough, "--pack") or ""
+    if model_arg.lower().endswith(".strata") and not pack_arg:
+        if "ling" in model_arg.lower():
+            return "ling32"
+        return "q4-lite"
+    if _extract_flag(passthrough, "--ple-gguf") or _extract_flag(passthrough, "--strata-experts"):
+        return "q4-lite"
+    return "flash-next"
+
+
 def resolve_binary(
     name: str,
     bundle_dir: Path | None = None,
     repo_root: Path = REPO_ROOT,
+    *,
+    engine: str = "flash-next",
+    platform_override: str | None = None,
 ) -> tuple[Path | None, dict[str, str]]:
     """Resolves an engine/agent binary from a boxed bundle first, then local build trees."""
+    is_win = _is_windows(platform_override)
+    names = [_exe_name(name, platform_override)]
+    if is_win and names[0] != name:
+        names.append(name)
+
     search_dirs: list[Path] = []
     if bundle_dir is not None:
         search_dirs.extend([bundle_dir, bundle_dir / "hip", bundle_dir / "sycl", bundle_dir / "cuda", bundle_dir / "bin"])
+    if engine == "q4-lite":
+        search_dirs.extend([
+            repo_root / "build-hip-q4lite",
+            repo_root / "build-sycl-q4lite",
+            repo_root / "build-cuda-q4lite",
+            repo_root / "build-q4lite",
+        ])
+    elif engine == "ling32":
+        search_dirs.extend([
+            repo_root / "build-ling32-hip",
+            repo_root / "build-ling32-sycl",
+            repo_root / "build-ling32-cuda",
+            repo_root / "build-ling32",
+        ])
     search_dirs.extend([
         repo_root / "build-hip-franken",
         repo_root / "build-sycl-franken",
@@ -375,11 +654,15 @@ def resolve_binary(
         repo_root / "engine",
     ])
     for d in search_dirs:
-        cand = d / name
-        if cand.is_file() and os.access(cand, os.X_OK):
+        for cand_name in names:
+            cand = d / cand_name
+            if not cand.is_file():
+                continue
+            if not is_win and not os.access(cand, os.X_OK):
+                continue
             # Boxed bundle binaries carry RUNPATH $ORIGIN; source builds use .venv TheRock libs.
             in_bundle = bundle_dir is not None and (bundle_dir == d or bundle_dir in d.parents)
-            env = dict(os.environ) if in_bundle else _therock_env(repo_root)
+            env = dict(os.environ) if (in_bundle or is_win) else _therock_env(repo_root)
             return cand, env
     return None, dict(os.environ)
 
@@ -392,30 +675,46 @@ def build_agent_command(
     bundle_dir: Path | None = None,
     repo_root: Path = REPO_ROOT,
     docker_container_name: str | None = None,
+    *,
+    engine: str = "flash-next",
+    platform_override: str | None = None,
 ) -> tuple[list[str], dict[str, str], bool]:
     """Builds the argv, env, and is_docker flag for one agent subprocess."""
-    exe_name = f"franken-agent-{spec.vendor}"
+    is_win = _is_windows(platform_override)
+    is_mac = _is_macos(platform_override)
+    base_exe = f"franken-agent-ling32-{spec.vendor}" if engine == "ling32" else f"franken-agent-{spec.vendor}"
+    exe_name = _exe_name(base_exe, platform_override)
     binary = spec.binary
     env = dict(spec.env) if spec.env else {}
     if binary is None:
-        binary, resolved_env = resolve_binary(exe_name, bundle_dir=bundle_dir, repo_root=repo_root)
+        binary, resolved_env = resolve_binary(
+            base_exe, bundle_dir=bundle_dir, repo_root=repo_root,
+            engine=engine, platform_override=platform_override,
+        )
         if not env:
             env = resolved_env
 
     # Native SYCL binary works directly when bundled with its SYCL runtime libs
-    # (libsycl.so* in same folder), otherwise fall back to strata-sycl-dev Docker image.
-    use_docker = spec.use_docker
-    if spec.vendor == "sycl" and not use_docker:
+    # (libsycl.so* / sycl*.dll in same folder), otherwise fall back to Docker on Linux only.
+    use_docker = spec.use_docker and not is_win and not is_mac
+    if spec.vendor == "sycl" and not use_docker and not is_win and not is_mac:
         if binary is None:
             use_docker = True
         else:
-            has_sycl_rt = any(binary.parent.glob("libsycl.so*")) or bool(shutil.which("icpx"))
+            has_sycl_rt = (
+                any(binary.parent.glob("libsycl.so*"))
+                or any(binary.parent.glob("sycl*.dll"))
+                or bool(shutil.which("icpx"))
+            )
             if not has_sycl_rt:
                 use_docker = True
 
-    agent_args = ["--shm", spec.shm_name, "--pack", pack_dir, "--wait-ms", str(wait_ms)]
-    if native_gguf:
-        agent_args.extend(["--native", native_gguf])
+    if engine == "ling32":
+        agent_args = ["--shm", spec.shm_name, "--model", pack_dir, "--wait-ms", str(wait_ms)]
+    else:
+        agent_args = ["--shm", spec.shm_name, "--pack", pack_dir, "--wait-ms", str(wait_ms)]
+        if native_gguf:
+            agent_args.extend(["--native", native_gguf])
     if spec.slots > 0:
         agent_args.extend(["--slots", str(spec.slots)])
     if spec.vendor in ("hip", "cuda"):
@@ -423,7 +722,6 @@ def build_agent_command(
 
     if use_docker:
         cname = docker_container_name or f"franken_agent_{os.getpid()}_{spec.shm_name.lstrip('/')}"
-        # Mount repo_root (containing build-sycl-franken), pack_dir, native_gguf parent, and /dev/shm.
         mounts: list[tuple[str, str, bool]] = [(str(repo_root), "/src", False)]
         pack_parent = str(Path(pack_dir).resolve().parent)
         mounts.append((pack_parent, pack_parent, True))
@@ -439,7 +737,10 @@ def build_agent_command(
                 mounts.append((str(binary.parent), "/agent_bin", True))
                 container_bin = f"/agent_bin/{binary.name}"
         else:
-            container_bin = f"/src/build-sycl-franken/{exe_name}"
+            default_dir = "build-ling32-sycl" if engine == "ling32" else (
+                "build-sycl-q4lite" if engine == "q4-lite" else "build-sycl-franken"
+            )
+            container_bin = f"/src/{default_dir}/{exe_name}"
 
         cmd = ["docker", "run", "--rm", "--name", cname, "--device", "/dev/dri", "-v", "/dev/shm:/dev/shm"]
         for host_p, cont_p, ro in mounts:
@@ -470,9 +771,23 @@ def build_primary_franken_args(plan: LaunchPlan) -> list[str]:
     return args
 
 
-def cleanup_shm_paths(shm_names: Iterable[str], shm_dir: Path | str = "/dev/shm") -> list[Path]:
-    """Unlinks any leftover POSIX /dev/shm files for the given shm names."""
-    root = Path(shm_dir)
+def cleanup_shm_paths(
+    shm_names: Iterable[str],
+    shm_dir: Path | str | None = None,
+    *,
+    platform_override: str | None = None,
+) -> list[Path]:
+    """Unlinks leftover POSIX /dev/shm files on Linux (no-op on Windows / macOS unless shm_dir given)."""
+    if shm_dir is None:
+        if _is_windows(platform_override) or _is_macos(platform_override):
+            return []
+        root = Path("/dev/shm")
+    else:
+        if _is_windows(platform_override) and str(shm_dir) == "/dev/shm":
+            return []
+        root = Path(shm_dir)
+    if not root.is_dir():
+        return []
     removed: list[Path] = []
     for raw in shm_names:
         clean = raw.lstrip("/")
@@ -498,21 +813,26 @@ class AgentSupervisor:
         native_gguf: str | None = None,
         bundle_dir: Path | None = None,
         repo_root: Path = REPO_ROOT,
-        shm_dir: Path | str = "/dev/shm",
+        shm_dir: Path | str | None = None,
         wait_ms: int = 180000,
         log_dir: Path | None = None,
+        engine: str = "flash-next",
+        platform_override: str | None = None,
     ) -> None:
         self.specs = list(specs)
         self.pack_dir = pack_dir
         self.native_gguf = native_gguf
         self.bundle_dir = bundle_dir
         self.repo_root = repo_root
-        self.shm_dir = Path(shm_dir)
+        self.shm_dir = Path(shm_dir) if shm_dir is not None else None
         self.wait_ms = wait_ms
         self.log_dir = log_dir
+        self.engine = engine
+        self.platform_override = platform_override
         self._procs: list[tuple[AgentLaunchSpec, subprocess.Popen, str | None, object | None]] = []
 
     def start(self) -> None:
+        is_win = _is_windows(self.platform_override)
         for i, spec in enumerate(self.specs):
             cname = f"franken_agent_{os.getpid()}_{i}_{spec.vendor}"
             cmd, env, is_docker = build_agent_command(
@@ -523,6 +843,8 @@ class AgentSupervisor:
                 bundle_dir=self.bundle_dir,
                 repo_root=self.repo_root,
                 docker_container_name=cname,
+                engine=self.engine,
+                platform_override=self.platform_override,
             )
             log_fh = None
             stderr_dst = sys.stderr
@@ -530,16 +852,20 @@ class AgentSupervisor:
                 self.log_dir.mkdir(parents=True, exist_ok=True)
                 log_fh = (self.log_dir / f"franken-agent-{spec.vendor}-{i}.log").open("w", encoding="utf-8")
                 stderr_dst = log_fh
-            proc = subprocess.Popen(
-                cmd,
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=stderr_dst,
-                start_new_session=True,
-            )
+            popen_kw: dict = {
+                "env": env,
+                "stdout": subprocess.DEVNULL,
+                "stderr": stderr_dst,
+            }
+            if is_win:
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_kw["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kw)
             self._procs.append((spec, proc, cname if is_docker else None, log_fh))
 
     def stop(self, grace_s: float = 3.0) -> None:
+        is_win = _is_windows(self.platform_override)
         deadline = time.monotonic() + grace_s
         for _, proc, _, _ in self._procs:
             rem = max(0.05, deadline - time.monotonic())
@@ -551,26 +877,38 @@ class AgentSupervisor:
 
         for _, proc, cname, _ in self._procs:
             if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except OSError:
+                if is_win or not hasattr(os, "killpg"):
                     try:
                         proc.terminate()
                     except OSError:
                         pass
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except OSError:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
                 try:
                     proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
                     if cname:
                         subprocess.run(["docker", "rm", "-f", cname],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except OSError:
+                    if is_win or not hasattr(os, "killpg"):
                         try:
                             proc.kill()
                         except OSError:
                             pass
+                    else:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
                     try:
                         proc.wait(timeout=2.0)
                     except subprocess.TimeoutExpired:
@@ -583,7 +921,11 @@ class AgentSupervisor:
                 except OSError:
                     pass
         self._procs.clear()
-        cleanup_shm_paths([s.shm_name for s in self.specs], shm_dir=self.shm_dir)
+        cleanup_shm_paths(
+            [s.shm_name for s in self.specs],
+            shm_dir=self.shm_dir,
+            platform_override=self.platform_override,
+        )
 
     def __enter__(self) -> "AgentSupervisor":
         self.start()
@@ -744,6 +1086,8 @@ def _collect_wrapper_launcher_flags(ns: argparse.Namespace) -> list[str]:
     flags: list[str] = []
     if ns.bundle_dir is not None:
         flags.extend(["--bundle-dir", str(ns.bundle_dir.resolve())])
+    if getattr(ns, "engine", "auto") and ns.engine != "auto":
+        flags.extend(["--engine", ns.engine])
     if ns.primary_bin is not None:
         flags.extend(["--primary-bin", str(ns.primary_bin.resolve())])
     if ns.primary_vendor is not None:
@@ -847,8 +1191,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     ap.add_argument("--bundle-dir", type=Path, default=None, help="Boxed FrankenStrata bundle directory")
-    ap.add_argument("--primary-bin", type=Path, default=None, help="Override path to primary strata executable")
-    ap.add_argument("--primary-vendor", choices=("hip", "cuda", "sycl"), default=None,
+    ap.add_argument("--engine", choices=("auto", "flash-next", "q4-lite", "ling32"), default="auto",
+                    help="Target Strata engine family (default: auto)")
+    ap.add_argument("--primary-bin", type=Path, default=None, help="Override path to primary engine executable")
+    ap.add_argument("--primary-vendor", choices=("hip", "cuda", "sycl", "metal"), default=None,
                     help="Prefer this GPU vendor as Primary")
     ap.add_argument("--agents", default="auto",
                     help="Comma-separated agent vendors (e.g. 'sycl', 'cpu', 'none') or 'auto' (default)")
@@ -897,7 +1243,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     passthrough = _strip_separator(passthrough)
 
     gpus = discover_gpus()
-    shm_prefix = f"/franken_{os.getpid()}"
+    engine_family = detect_engine_family(ns.engine, passthrough)
+    shm_prefix = f"/fk_{os.getpid() % 100000}"
     plan = select_tier_plan(
         gpus,
         profile_path=ns.hw_profile if ns.hw_profile.is_file() else None,
@@ -956,6 +1303,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     pack_dir = _extract_flag(passthrough, "--pack")
+    if not pack_dir and engine_family == "ling32":
+        pack_dir = _extract_flag(passthrough, "--model")
     native_gguf = _extract_flag(passthrough, "--native")
 
     if (ns.reprofile or ns.profile or ns.profile_only) and (ns.reprofile or not ns.hw_profile.is_file()):
@@ -982,17 +1331,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         return run_serve_http(ns, plan, passthrough, pack_dir=pack_dir)
 
+    primary_exe_name = "strata-ling32" if engine_family == "ling32" else "strata"
     primary_bin = ns.primary_bin
     primary_env = dict(os.environ)
     if primary_bin is None:
-        primary_bin, primary_env = resolve_binary("strata", bundle_dir=ns.bundle_dir)
+        primary_bin, primary_env = resolve_binary(primary_exe_name, bundle_dir=ns.bundle_dir, engine=engine_family)
     if primary_bin is None:
-        print("franken-strata: cannot find primary 'strata' executable (pass --primary-bin or --bundle-dir)",
+        print(f"franken-strata: cannot find primary '{primary_exe_name}' executable (pass --primary-bin or --bundle-dir)",
               file=sys.stderr)
         return 1
 
     if plan.agents and not pack_dir:
-        print("franken-strata: multi-GPU launch requires --pack <dir> so agents open the same pack",
+        req_flag = "--model <.strata>" if engine_family == "ling32" else "--pack <dir>"
+        print(f"franken-strata: multi-GPU launch requires {req_flag} so agents open the same model",
               file=sys.stderr)
         return 2
 
@@ -1006,7 +1357,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     def _forward_signal(signum, _frame):
         if primary_proc is not None and primary_proc.poll() is None:
             try:
-                primary_proc.send_signal(signum)
+                if _is_windows():
+                    primary_proc.terminate()
+                else:
+                    primary_proc.send_signal(signum)
             except OSError:
                 pass
 
@@ -1018,6 +1372,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             pack_dir=pack_dir or "",
             native_gguf=native_gguf,
             bundle_dir=ns.bundle_dir,
+            engine=engine_family,
         ):
             primary_proc = subprocess.Popen(primary_cmd, env=primary_env)
             return primary_proc.wait()
