@@ -574,6 +574,7 @@ class StudioController:
             self._install_proc = subprocess.Popen(
                 cmd, cwd=str(self.repo_root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0,
                 env={**os.environ, "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"},
             )
             threading.Thread(target=self._pump_install, daemon=True).start()
@@ -717,6 +718,7 @@ class StudioController:
                     proc = subprocess.Popen(
                         cmd, cwd=str(self.repo_root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, encoding="utf-8", errors="replace", env=env,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0,
                     )
                     assert proc.stdout is not None
                     for line in proc.stdout:

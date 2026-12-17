@@ -93,6 +93,7 @@ def _ensure_hy4_tokenizer(strata_path: Path, cache_root: Path) -> Path:
         [sys.executable, str(tool), "--strata", str(strata_path), "--out", str(tok_dir)],
         check=True,
         cwd=REPO_ROOT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0,
         env={**os.environ, "PYTHONUTF8": "1"},
     )
     return tok_dir

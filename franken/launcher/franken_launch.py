@@ -286,6 +286,7 @@ def _discover_gpus_windows(
                     [ps, "-NoProfile", "-Command",
                      "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,PNPDeviceID | ConvertTo-Json -Compress"],
                     capture_output=True, text=True, timeout=6, check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if r.returncode == 0 and r.stdout.strip():
                     data = json.loads(r.stdout.strip())
@@ -915,7 +916,10 @@ class AgentSupervisor:
                 "stderr": stderr_dst,
             }
             if is_win:
-                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                popen_kw["creationflags"] = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                )
             else:
                 popen_kw["start_new_session"] = True
             try:

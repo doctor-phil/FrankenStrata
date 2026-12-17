@@ -286,7 +286,10 @@ class MultiModelSupervisor:
             "stderr": sys.stderr,
         }
         if _is_windows():
-            kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            kw["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
         else:
             kw["start_new_session"] = True
         return subprocess.Popen(cmd, **kw)
