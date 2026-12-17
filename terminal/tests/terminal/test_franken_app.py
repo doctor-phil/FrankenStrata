@@ -241,32 +241,25 @@ def test_per_pool_cost_model_profiler_toggle_and_hw_profile_wiring(tmp_path: Pat
     assert "hw_profile" not in cfg_off["models"][0]["franken"]
     assert not warn_off
 
-    # Toggle ON without existing profile: warns cleanly and falls back to online learning.
-    cfg_missing, warn_missing = compile_pools_to_router_config(
-        [{**base_pool, "optimize_cost_model": True}],
-        gpus=gpus, local_models=local_models, local_engines=local_engines,
-        cache_root=tmp_path / "cache", log_dir=tmp_path / "logs",
-        prepare_artifacts=False, total_ram_bytes=64 * GIB, unified_memory=False,
-    )
-    assert "hw_profile" not in cfg_missing["models"][0]["franken"]
-    assert any("no profile exists yet" in w for w in warn_missing)
-
-    # Toggle ON with saved profile JSON: wires exact hw_profile path into franken block.
+    # Toggle ON before first run: still wires hw_profile path so EngineAdapter persists
+    # online-learned cost-model curves on shutdown and reloads them next launch!
     prof_file = tmp_path / "cache" / "profiles" / "pool-1-hw-profile.json"
-    prof_file.parent.mkdir(parents=True, exist_ok=True)
-    prof_file.write_text(json.dumps({
-        "schema_version": 1, "timestamp_utc": "2026-12-17T00:00:00Z",
-        "cpu": {"ms_base": 0.04, "ms_per_expert": 0.05},
-        "gpus": [{"id": "/franken_hy4_0_sycl0", "vendor": "SYCL", "a_ipc_ms": 0.03, "b_per_expert_ms": 0.01}],
-    }), encoding="utf-8")
-    cfg_on, warn_on = compile_pools_to_router_config(
+    cfg_first, warn_first = compile_pools_to_router_config(
         [{**base_pool, "optimize_cost_model": True}],
         gpus=gpus, local_models=local_models, local_engines=local_engines,
         cache_root=tmp_path / "cache", log_dir=tmp_path / "logs",
         prepare_artifacts=False, total_ram_bytes=64 * GIB, unified_memory=False,
     )
-    assert cfg_on["models"][0]["franken"]["hw_profile"] == str(prof_file)
-    assert not warn_on
+    assert cfg_first["models"][0]["franken"]["hw_profile"] == str(prof_file)
+    assert not warn_first
+    assert prof_file.parent.is_dir()
+
+    # Verify per-family native context limits exposed in catalog metadata.
+    assert 1048576 in CATALOG_BY_KEY["qwen4/Ultra"].to_dict()["contexts"]
+    assert max(CATALOG_BY_KEY["hy4/SQ-64"].to_dict()["contexts"]) == 131072
+    assert 524288 in CATALOG_BY_KEY["qwen/Q2_0"].to_dict()["contexts"]
+    assert 262144 in CATALOG_BY_KEY["inkling/SQ-20"].to_dict()["contexts"]
+    assert 262144 in CATALOG_BY_KEY["ling32/SQ-96"].to_dict()["contexts"]
 
 
 def test_install_scripts_present_and_well_formed():

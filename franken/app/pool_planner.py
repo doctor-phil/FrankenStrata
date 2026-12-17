@@ -301,12 +301,10 @@ def compile_pools_to_router_config(
         log_file = str(logs / f"{entry_id}.log")
         optimize_cm = bool(pool.get("optimize_cost_model", False))
         prof_path = Path(pool["profile_path"]) if pool.get("profile_path") else pool_profile_path(work_root, pool_id)
-        hw_profile_str = str(prof_path) if (optimize_cm and franken_agents and prof_path.is_file()) else None
-        if optimize_cm and franken_agents and not prof_path.is_file():
-            warnings.append(
-                f"Pool '{pool_name}': cost-model optimization is on, but no profile exists yet at {prof_path.name}; "
-                "using online cost-model learning until profiled."
-            )
+        hw_profile_str: str | None = None
+        if optimize_cm and franken_agents:
+            prof_path.parent.mkdir(parents=True, exist_ok=True)
+            hw_profile_str = str(prof_path)
 
         # Per-engine launch arguments + RAM-governed caps.
         if model.engine == "q4-lite" and model.format == "strata":

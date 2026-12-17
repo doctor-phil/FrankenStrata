@@ -21,6 +21,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 GIB = 1024 ** 3
 
 
+FAMILY_CONTEXTS: dict[str, tuple[int, ...]] = {
+    "qwen4": (8192, 32768, 65536, 131072, 262144, 524288, 1048576),
+    "inkling": (8192, 32768, 65536, 131072, 262144),
+    "hy4": (8192, 32768, 65536, 131072),
+    "flash-next": (8192, 32768, 65536, 131072, 204800, 262144, 393216, 524288),
+    "ling32": (8192, 32768, 65536, 131072, 262144),
+    "qwen36": (8192, 32768, 65536, 131072, 262144),
+    "ornith": (8192, 32768, 65536, 131072, 262144),
+}
+
+
 @dataclass(frozen=True)
 class CatalogModel:
     key: str                         # Unique stable identifier, e.g. "qwen4/Ultra"
@@ -49,7 +60,9 @@ class CatalogModel:
     supports_pooling: bool = True
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["contexts"] = list(FAMILY_CONTEXTS.get(self.family_id, (8192, 32768, 65536, 131072)))
+        return d
 
 
 def build_full_catalog() -> list[CatalogModel]:

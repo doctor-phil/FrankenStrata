@@ -449,15 +449,20 @@ function renderPoolsGrid(){
       </div>`;
     }).join('') : '<div class="sub" style="padding:14px">No models match current filters for this hardware pool.</div>';
 
+    const selCat = (STATE.catalog || []).find(m => m.key === p.model_key);
+    const ctxOpts = (selCat && selCat.contexts && selCat.contexts.length)
+      ? selCat.contexts : [8192, 32768, 65536, 131072];
+    const fmtCtx = c => c >= 1048576 ? (c / 1048576) + 'M' : (c / 1024) + 'K';
+    const curCtx = ctxOpts.includes(p.context) ? p.context : (selCat ? selCat.default_context : 32768);
     const isPooled = assignedObjs.length > 1 || !!p.include_cpu;
     const profSummary = (STATE.profiles || {})[pid];
     const profRunning = STATE.profile_job && STATE.profile_job.running && STATE.profile_job.pool_id === pid;
     const profBadge = profRunning
       ? '<span class="pill blue">Profiling…</span>'
       : profSummary
-        ? `<span class="pill green" title="${esc(profSummary.timestamp_utc || '')} — ${esc(profSummary.path)}">Profiled (${profSummary.gpu_count} GPU)</span>`
+        ? `<span class="pill green" title="${esc(profSummary.timestamp_utc || '')} — ${esc(profSummary.path)}">Saved profile (${profSummary.gpu_count} agent${profSummary.gpu_count===1?'':'s'})</span>`
         : p.optimize_cost_model
-          ? (STATE.profiler_available ? '<span class="pill amber">Not profiled yet</span>' : '<span class="pill">Needs franken-profile binary</span>')
+          ? '<span class="pill blue">Auto-saves online learning on stop</span>'
           : '';
 
     return `<div class="pool-card">
@@ -483,17 +488,17 @@ function renderPoolsGrid(){
         ${p.include_cpu ? `<label>Slots: <input type="number" min="16" max="4096" style="width:72px" value="${p.cpu_slots||128}" onchange="setPoolField(${idx},'cpu_slots',+this.value)"></label>` : ''}
         <label>Context:
           <select onchange="setPoolField(${idx},'context',+this.value)">
-            ${[8192,32768,65536,131072].map(c=>`<option value="${c}" ${(p.context||32768)===c?'selected':''}>${c/1024}K</option>`).join('')}
+            ${ctxOpts.map(c=>`<option value="${c}" ${curCtx===c?'selected':''}>${fmtCtx(c)}</option>`).join('')}
           </select>
         </label>
       </div>
 
       <div class="field-row" style="padding:6px 9px;background:var(--bg);border:1px solid var(--border);border-radius:7px">
-        <label title="Run franken-profile to benchmark CPU/GPU latency and seed the online cost model (--franken-profile) for this pool">
+        <label title="Saves online-learned CPU/GPU latency curves to hw-profile.json on shutdown and reloads them next launch (works for every pooled engine including Hy4); optionally pre-calibrate with franken-profile">
           <input type="checkbox" ${p.optimize_cost_model?'checked':''} onchange="setPoolField(${idx},'optimize_cost_model',this.checked)">
-          Optimize cost model (<code>franken-profile</code>)
+          Persist &amp; optimize cost model (<code>--franken-profile</code>)
         </label>
-        <button class="btn sm" ${profRunning?'disabled':''} onclick="runPoolProfiler('${esc(pid)}')" title="${isPooled?'Benchmark this pool now to generate hw-profile.json':'Cost-model profiling applies when pooling 2+ GPUs or CPU worker'}">${profSummary?'Re-profile':'Run Profiler'}</button>
+        <button class="btn sm" ${profRunning?'disabled':''} onclick="runPoolProfiler('${esc(pid)}')" title="${isPooled?'Optional offline pre-calibration via franken-profile binary':'Applies when pooling 2+ GPUs or CPU worker'}">${profSummary?'Re-profile':'Run Profiler'}</button>
         ${profBadge}
         ${!isPooled && p.optimize_cost_model ? '<span class="sub">(applies when pooling 2+ devices)</span>' : ''}
       </div>

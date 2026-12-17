@@ -72,26 +72,69 @@ public:
         controller_.init(n_layers_, n_expert_, raw_agents_, cfg.cost_model,
                          cfg.adapt_swaps >= 0 ? cfg.adapt_swaps : 8);
 
-        if (!cfg.profile_path.empty()) {
+        profile_path_ = cfg.profile_path;
+        loaded_profile_ = profiler::HwProfile{};
+        avg_blob_bytes_ = 0;
+        if (!blob_bytes.empty()) {
+            uint64_t sum = 0;
+            for (uint64_t b : blob_bytes) sum += b;
+            avg_blob_bytes_ = sum / uint64_t(blob_bytes.size());
+        }
+        loaded_profile_.n_layers = n_layers_;
+        loaded_profile_.n_expert = n_expert_;
+        loaded_profile_.k = geom_offer.k;
+        loaded_profile_.n_embd = geom_offer.n_embd;
+        loaded_profile_.avg_blob_bytes = avg_blob_bytes_;
+
+        if (!profile_path_.empty()) {
             profiler::HwProfile prof{};
             std::string perr;
-            if (profiler::load_hw_profile(cfg.profile_path, prof, perr)) {
+            if (profiler::load_hw_profile(profile_path_, prof, perr)) {
                 controller_.seed_from_profile(prof);
+                loaded_profile_ = std::move(prof);
             } else {
-                std::fprintf(stderr, "strata franken: warning: could not load profile '%s': %s\n",
-                             cfg.profile_path.c_str(), perr.c_str());
+                std::fprintf(stderr, "strata franken: profile '%s' not found yet (%s); will persist online cost-model learning on shutdown\n",
+                             profile_path_.c_str(), perr.c_str());
             }
         }
         return true;
     }
 
+    // Persists online-learned CPU and agent latency models to `profile_path_` when set.
+    bool save_learned_profile(std::string* err_out = nullptr) {
+        if (profile_path_.empty() || agents_.empty()) return false;
+        profiler::HwProfile prof = loaded_profile_;
+        if (!controller_.export_learned_profile(prof, avg_blob_bytes_)) return false;
+        std::string serr;
+        if (!profiler::save_hw_profile(profile_path_, prof, serr)) {
+            if (err_out) *err_out = serr;
+            std::fprintf(stderr, "strata franken: warning: could not save online profile '%s': %s\n",
+                         profile_path_.c_str(), serr.c_str());
+            return false;
+        }
+        loaded_profile_ = std::move(prof);
+        std::fprintf(stderr,
+                     "strata franken-control: saved online cost-model profile to '%s' "
+                     "(cpu T(n)=%.3f+%.3f*n ms, %zu agent(s))\n",
+                     profile_path_.c_str(),
+                     loaded_profile_.cpu.ms_base, loaded_profile_.cpu.ms_per_expert,
+                     loaded_profile_.gpus.size());
+        return true;
+    }
+
     void close() {
+        if (!profile_path_.empty() && !agents_.empty()) {
+            (void)save_learned_profile();
+        }
         for (auto& ag : agents_) {
             if (ag) ag->close();
         }
         agents_.clear();
         raw_agents_.clear();
         launched_agents_.clear();
+        profile_path_.clear();
+        loaded_profile_ = profiler::HwProfile{};
+        avg_blob_bytes_ = 0;
         n_layers_ = 0;
         n_expert_ = 0;
     }
@@ -257,6 +300,9 @@ private:
     std::vector<std::unique_ptr<AgentTier>> agents_;
     std::vector<AgentTier*> raw_agents_;
     control::TierController controller_;
+    std::string profile_path_;
+    profiler::HwProfile loaded_profile_;
+    uint64_t avg_blob_bytes_ = 0;
     std::vector<size_t> launched_agents_;
     std::vector<int32_t> owner_buf_;
     std::vector<int32_t> fkind_buf_;

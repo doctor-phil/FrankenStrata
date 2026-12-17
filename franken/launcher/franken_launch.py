@@ -819,7 +819,7 @@ def build_primary_franken_args(plan: LaunchPlan) -> list[str]:
         args.extend(["--franken-agent", val])
     if plan.agents:
         args.extend(["--franken-cost-model", plan.cost_model])
-        if plan.profile_path is not None and plan.profile_path.is_file():
+        if plan.profile_path is not None:
             args.extend(["--franken-profile", str(plan.profile_path)])
         if plan.adapt_swaps is not None:
             args.extend(["--franken-adapt-swaps", str(plan.adapt_swaps)])

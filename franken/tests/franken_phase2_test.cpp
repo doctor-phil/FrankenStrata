@@ -661,6 +661,107 @@ void test_elastic_kv_eviction_cascade() {
     std::printf("[PASS] test_elastic_kv_eviction_cascade\n");
 }
 
+void test_online_cost_model_persistence_roundtrip() {
+    const std::string shm_name = "/fk_p2_ps_" + std::to_string(fi::current_pid() % 100000ull);
+    const std::string prof_path =
+#if defined(_WIN32)
+        "franken_phase2_persist_profile_" + std::to_string(unsigned(fi::current_pid())) + ".json";
+#else
+        "/tmp/franken_phase2_persist_profile_" + std::to_string(unsigned(fi::current_pid())) + ".json";
+#endif
+    std::remove(prof_path.c_str());
+
+    fw::Geometry g{};
+    g.n_layers = 2;
+    g.n_expert = 12;
+    g.k = 4;
+    g.n_embd = 64;
+    g.max_tokens = fw::kDefaultMaxTokens;
+    g.max_entries = fw::kDefaultMaxEntries;
+    g.pack.format = uint32_t(fw::PackFormat::ExpertsBin);
+    g.pack.experts_bin_size = 2 * 12 * 1024;
+    std::vector<uint64_t> blobs(size_t(g.n_layers), 1024);
+
+    auto run_session = [&](bool expect_seeded_on_start) {
+        auto run_agent = [&]() -> bool {
+            MockDynamicCpuBackend backend(/*cap_slots=*/4, /*promote_delay_us=*/1000);
+            fa::AgentLoopConfig lcfg{};
+            lcfg.shm_name = shm_name;
+            lcfg.attach_timeout_ms = 5000;
+            lcfg.verbose = false;
+            fa::AgentLoopStats stats{};
+            std::string err;
+            return fa::run_agent_loop(lcfg, backend, stats, err);
+        };
+#if !defined(_WIN32)
+        pid_t pid = ::fork();
+        assert(pid >= 0);
+        if (pid == 0) _exit(run_agent() ? 0 : 1);
+#else
+        bool agent_ok = false;
+        std::thread agent_thread([&] { agent_ok = run_agent(); });
+#endif
+
+        std::vector<uint8_t> claimed(size_t(g.n_layers * g.n_expert), 0);
+        std::vector<std::pair<int32_t, int32_t>> ranked = {{0, 0}, {0, 1}, {0, 2}, {0, 3}};
+
+        fp::EngineAdapter adapter;
+        fp::EngineAdapterConfig cfg{};
+        cfg.agent_specs = {shm_name + ",slots=4"};
+        cfg.profile_path = prof_path;
+        cfg.cost_model = true;
+        cfg.deadline_ms = 100.0;
+        cfg.hello_timeout_ms = 5000;
+        cfg.open_timeout_ms = 5000;
+
+        std::string err;
+        assert(adapter.open_agents(cfg, g, blobs, ranked, claimed, err));
+        assert(adapter.controller().cpu_model().seeded == expect_seeded_on_start);
+        assert(adapter.controller().agent_model(0).seeded == expect_seeded_on_start);
+
+        if (!expect_seeded_on_start) {
+            // Feed enough live CPU and agent observations to warm both models and verify save on close().
+            for (int r = 0; r < 10; ++r) {
+                const int n = (r % 4) + 1;
+                adapter.controller().observe_cpu(n, 0.05 + 0.12 * double(n));
+                adapter.controller().observe_agent(0, n, 0.08 + 0.02 * double(n));
+            }
+            assert(adapter.controller().cpu_model().ready());
+            assert(adapter.controller().agent_model(0).ready());
+        } else {
+            // Reloaded profile must carry forward the previously learned CPU & agent slopes.
+            assert(adapter.controller().cpu_model().ready());
+            assert(adapter.controller().agent_model(0).ready());
+            assert(adapter.controller().cpu_model().b > 0.05);
+            assert(adapter.controller().agent_model(0).a > 0.02);
+        }
+
+        adapter.close();
+#if !defined(_WIN32)
+        int status = 0;
+        assert(::waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#else
+        agent_thread.join();
+        assert(agent_ok);
+#endif
+    };
+
+    // Session 1: file doesn't exist -> learns online -> saves on close().
+    run_session(/*expect_seeded_on_start=*/false);
+    pr::HwProfile saved{};
+    std::string perr;
+    assert(pr::load_hw_profile(prof_path, saved, perr));
+    assert(saved.cpu.ms_per_expert > 0.05);
+    assert(saved.gpus.size() == 1);
+    assert(saved.gpus[0].a_ipc_ms > 0.02);
+
+    // Session 2: restarts pointing at same path -> seeded immediately with zero warmup!
+    run_session(/*expect_seeded_on_start=*/true);
+    std::remove(prof_path.c_str());
+    std::printf("[PASS] test_online_cost_model_persistence_roundtrip\n");
+}
+
 }  // namespace
 
 int main() {
@@ -671,6 +772,7 @@ int main() {
     test_online_cost_model_gating();
     test_cost_model_cold_start_spike_resilience();
     test_elastic_kv_eviction_cascade();
+    test_online_cost_model_persistence_roundtrip();
     std::printf("ALL franken_phase2_test CHECKS PASSED\n");
     return 0;
 }
