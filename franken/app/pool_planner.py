@@ -29,6 +29,43 @@ from franken.launcher.ram_governor import (
 )
 
 
+def pool_profile_path(work_root: Path, pool_id: str) -> Path:
+    """Canonical per-pool hardware profile path (`<work_root>/profiles/<pool_id>-hw-profile.json`)."""
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in str(pool_id or "pool")).strip("-") or "pool"
+    return Path(work_root) / "profiles" / f"{safe}-hw-profile.json"
+
+
+def read_profile_summary(path: Path) -> dict[str, Any] | None:
+    """Reads concise metadata from an existing `franken-hw-profile.json`, or None if absent/invalid."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        cpu = data.get("cpu") or {}
+        gpus = data.get("gpus") or []
+        return {
+            "path": str(path),
+            "timestamp_utc": data.get("timestamp_utc") or "",
+            "cpu_ms_base": cpu.get("ms_base"),
+            "cpu_ms_per_expert": cpu.get("ms_per_expert"),
+            "gpu_count": len(gpus),
+            "gpus": [
+                {
+                    "id": g.get("id"),
+                    "vendor": g.get("vendor"),
+                    "a_ipc_ms": g.get("a_ipc_ms"),
+                    "b_per_expert_ms": g.get("b_per_expert_ms"),
+                    "pcie_h2d_gbps": g.get("pcie_h2d_gbps"),
+                }
+                for g in gpus if isinstance(g, dict)
+            ],
+        }
+    except (OSError, ValueError):
+        return None
+
+
 def _runtime_lib_dirs(extra_lib_dirs: Sequence[str] = ()) -> list[str]:
     """Collects existing runtime DLL / shared-library directories (e.g. Intel oneAPI, ROCm SDK)."""
     out: list[str] = []
@@ -262,6 +299,14 @@ def compile_pools_to_router_config(
         entry_id = f"{pool_id}-{model.family_id}-{model.variant.split()[0].lower()}".replace("_", "-")
         entry_id = "".join(ch if ch.isalnum() or ch in "-." else "-" for ch in entry_id).strip("-")
         log_file = str(logs / f"{entry_id}.log")
+        optimize_cm = bool(pool.get("optimize_cost_model", False))
+        prof_path = Path(pool["profile_path"]) if pool.get("profile_path") else pool_profile_path(work_root, pool_id)
+        hw_profile_str = str(prof_path) if (optimize_cm and franken_agents and prof_path.is_file()) else None
+        if optimize_cm and franken_agents and not prof_path.is_file():
+            warnings.append(
+                f"Pool '{pool_name}': cost-model optimization is on, but no profile exists yet at {prof_path.name}; "
+                "using online cost-model learning until profiled."
+            )
 
         # Per-engine launch arguments + RAM-governed caps.
         if model.engine == "q4-lite" and model.format == "strata":
@@ -301,6 +346,7 @@ def compile_pools_to_router_config(
                     "native": str(paths["gguf"]),
                     "cost_model": "on",
                     "agents": franken_agents,
+                    **({"hw_profile": hw_profile_str} if hw_profile_str else {}),
                 }
 
         elif model.engine == "inkling":
@@ -318,6 +364,7 @@ def compile_pools_to_router_config(
                     "native": str(model_path),
                     "cost_model": "on",
                     "agents": franken_agents,
+                    **({"hw_profile": hw_profile_str} if hw_profile_str else {}),
                 }
 
         elif model.engine == "hy4":
@@ -353,6 +400,7 @@ def compile_pools_to_router_config(
                     "bundle_dir": str(Path(primary_exe).parent),
                     "cost_model": "on",
                     "agents": franken_agents,
+                    **({"hw_profile": hw_profile_str} if hw_profile_str else {}),
                 }
 
         elif model.engine == "ling32":
@@ -371,6 +419,7 @@ def compile_pools_to_router_config(
                     "native": str(model_path),
                     "cost_model": "on",
                     "agents": franken_agents,
+                    **({"hw_profile": hw_profile_str} if hw_profile_str else {}),
                 }
 
         else:
@@ -393,6 +442,7 @@ def compile_pools_to_router_config(
                     "native": str(model_path),
                     "cost_model": "on",
                     "agents": franken_agents,
+                    **({"hw_profile": hw_profile_str} if hw_profile_str else {}),
                 }
 
         model_entry: dict[str, Any] = {

@@ -1040,6 +1040,8 @@ def discover_local_engines(
                 else:
                     for fam in fams:
                         _record(fam, vendor, fp)
+            elif name == f"franken-profile{ext}":
+                _record("profiler", "bin", fp)
             elif name.startswith("franken-agent-"):
                 stem = name[:-4] if ext and name.lower().endswith(".exe") else name
                 parts = stem.split("-")  # e.g. franken-agent-hy4-sycl or franken-agent-sycl

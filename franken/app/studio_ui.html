@@ -155,6 +155,14 @@ pre{background:#0b0f14;border:1px solid var(--border);border-radius:8px;padding:
     <pre id="installLog"></pre>
   </div>
 
+  <div id="profileSection" class="box" style="display:none;margin-bottom:14px">
+    <h2>
+      <span id="profileTitle">Cost-Model Profiler (franken-profile)</span>
+      <button class="btn sm" onclick="document.getElementById('profileSection').style.display='none'">Hide</button>
+    </h2>
+    <pre id="profileLog"></pre>
+  </div>
+
   <div class="row" style="justify-content:space-between;margin-top:4px">
     <h2 style="margin:0;font-size:15px">Hardware Pools (<span id="poolCount">0</span>)</h2>
     <div class="sub">Assign any subset of GPUs (+ optional CPU tier) to each pool, then pick any Strata-supported model that fits.</div>
@@ -234,6 +242,7 @@ async function loadState(renderPools=true){
   renderHardware();
   renderLive();
   renderInstallJob();
+  renderProfileJob();
   if(renderPools) renderPoolsGrid();
 }
 
@@ -342,6 +351,18 @@ function renderInstallJob(){
   pre.scrollTop = pre.scrollHeight;
 }
 
+function renderProfileJob(){
+  const job = STATE.profile_job || {};
+  const sec = document.getElementById('profileSection');
+  if(!job.pool_id) return;
+  sec.style.display = 'block';
+  const st = job.running ? 'Running…' : (job.rc === 0 ? 'Completed' : `Exited (${job.rc})`);
+  document.getElementById('profileTitle').textContent = `Cost-Model Profiler (${job.pool_id}): ${st}`;
+  const pre = document.getElementById('profileLog');
+  pre.textContent = job.log || '';
+  pre.scrollTop = pre.scrollHeight;
+}
+
 function renderPoolsGrid(){
   const pools = STATE.settings.pools || [];
   const gpus = STATE.gpus || [];
@@ -428,6 +449,17 @@ function renderPoolsGrid(){
       </div>`;
     }).join('') : '<div class="sub" style="padding:14px">No models match current filters for this hardware pool.</div>';
 
+    const isPooled = assignedObjs.length > 1 || !!p.include_cpu;
+    const profSummary = (STATE.profiles || {})[pid];
+    const profRunning = STATE.profile_job && STATE.profile_job.running && STATE.profile_job.pool_id === pid;
+    const profBadge = profRunning
+      ? '<span class="pill blue">Profiling…</span>'
+      : profSummary
+        ? `<span class="pill green" title="${esc(profSummary.timestamp_utc || '')} — ${esc(profSummary.path)}">Profiled (${profSummary.gpu_count} GPU)</span>`
+        : p.optimize_cost_model
+          ? (STATE.profiler_available ? '<span class="pill amber">Not profiled yet</span>' : '<span class="pill">Needs franken-profile binary</span>')
+          : '';
+
     return `<div class="pool-card">
       <div class="pool-head">
         <input class="pool-name" value="${esc(p.name)}" onchange="renamePool(${idx},this.value)">
@@ -454,6 +486,16 @@ function renderPoolsGrid(){
             ${[8192,32768,65536,131072].map(c=>`<option value="${c}" ${(p.context||32768)===c?'selected':''}>${c/1024}K</option>`).join('')}
           </select>
         </label>
+      </div>
+
+      <div class="field-row" style="padding:6px 9px;background:var(--bg);border:1px solid var(--border);border-radius:7px">
+        <label title="Run franken-profile to benchmark CPU/GPU latency and seed the online cost model (--franken-profile) for this pool">
+          <input type="checkbox" ${p.optimize_cost_model?'checked':''} onchange="setPoolField(${idx},'optimize_cost_model',this.checked)">
+          Optimize cost model (<code>franken-profile</code>)
+        </label>
+        <button class="btn sm" ${profRunning?'disabled':''} onclick="runPoolProfiler('${esc(pid)}')" title="${isPooled?'Benchmark this pool now to generate hw-profile.json':'Cost-model profiling applies when pooling 2+ GPUs or CPU worker'}">${profSummary?'Re-profile':'Run Profiler'}</button>
+        ${profBadge}
+        ${!isPooled && p.optimize_cost_model ? '<span class="sub">(applies when pooling 2+ devices)</span>' : ''}
       </div>
 
       <div class="row" style="justify-content:space-between">
@@ -672,6 +714,20 @@ async function installModel(key){
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({model_key: key, dry_run: false}),
     });
+    await loadState(false);
+  }catch(err){
+    showBanner(err.message, 'err');
+  }
+}
+
+async function runPoolProfiler(poolId){
+  try{
+    await saveSettings(false);
+    await api('/api/profile-pool', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({pool_id: poolId}),
+    });
+    showBanner(`Started franken-profile for ${poolId}…`, 'ok');
     await loadState(false);
   }catch(err){
     showBanner(err.message, 'err');

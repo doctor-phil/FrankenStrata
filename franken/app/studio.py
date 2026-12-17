@@ -50,8 +50,18 @@ from franken.app.catalog import (
     discover_local_models,
     evaluate_model_fit,
 )
-from franken.app.pool_planner import compile_pools_to_router_config
-from franken.launcher.franken_launch import _is_windows, discover_gpus
+from franken.app.pool_planner import (
+    compile_pools_to_router_config,
+    pool_profile_path,
+    read_profile_summary,
+)
+from franken.launcher.franken_launch import (
+    AgentLaunchSpec,
+    AgentSupervisor,
+    _is_windows,
+    discover_gpus,
+    resolve_binary,
+)
 from franken.launcher.ram_governor import (
     DEFAULT_RAM_LIMIT_PCT,
     clamp_ram_limit_pct,
@@ -234,6 +244,7 @@ def _default_pools_for_gpus(
             "cpu_slots": 128,
             "model_key": chosen_key,
             "context": CATALOG_BY_KEY[chosen_key].default_context if chosen_key in CATALOG_BY_KEY else 32768,
+            "optimize_cost_model": False,
         })
     return pools
 
@@ -268,6 +279,7 @@ class StudioController:
         self._active_router_cfg: dict[str, Any] | None = None
         self._install_proc: subprocess.Popen | None = None
         self._install_state: dict[str, Any] = {"running": False, "model_key": None, "log": "", "rc": None}
+        self._profile_state: dict[str, Any] = {"running": False, "pool_id": None, "log": "", "rc": None, "profile_path": None}
 
         self.settings = self._load_settings(default_router_port=router_port)
         self.gpus: list[dict[str, Any]] = []
@@ -586,6 +598,145 @@ class StudioController:
             if rc == 0:
                 self.rescan()
 
+    def _find_profiler_bin(self) -> Path | None:
+        raw = self.local_engines.get("profiler", {}).get("bin")
+        if raw and Path(raw).is_file():
+            return Path(raw)
+        b, _ = resolve_binary("franken-profile", repo_root=self.repo_root)
+        return b
+
+    def profile_pool(self, pool_id: str) -> dict[str, Any]:
+        """Runs `franken-profile` for one pool in the background and saves its hw-profile JSON."""
+        with self._lock:
+            if self._profile_state.get("running"):
+                raise RuntimeError("A cost-model profiling job is already running.")
+            pools = self.settings.get("pools") or []
+            pool = next((p for p in pools if str(p.get("id")) == str(pool_id)), None)
+            if pool is None:
+                raise ValueError(f"Unknown pool: {pool_id}")
+            prof_bin = self._find_profiler_bin()
+            if prof_bin is None:
+                raise ValueError(
+                    "franken-profile binary not found. Build target 'franken-profile' (or add its folder in "
+                    "Folders & Engines), or leave 'Optimize cost model' off to learn latencies online."
+                )
+            gpu_by_id = {g["id"]: g for g in self.gpus}
+            gpu_ids = [gid for gid in (pool.get("gpus") or []) if gid in gpu_by_id]
+            if not gpu_ids:
+                raise ValueError(f"Pool '{pool.get('name')}' has no real local GPUs assigned.")
+            model_key = str(pool.get("model_key") or "")
+            model = CATALOG_BY_KEY.get(model_key)
+            if model is None:
+                raise ValueError(f"Pool '{pool.get('name')}' has no model selected.")
+            local = self.local_models.get(model.key)
+            if not local or not local.get("downloaded"):
+                raise ValueError(f"Model '{model.key}' must be downloaded before profiling this pool.")
+
+            primary_id = str(pool.get("primary_gpu") or gpu_ids[0])
+            if primary_id not in gpu_by_id:
+                primary_id = gpu_ids[0]
+            primary = gpu_by_id[primary_id]
+            workers = [gpu_by_id[gid] for gid in gpu_ids if gid != primary_id]
+            fam_eng = self.local_engines.get(model.engine, {})
+
+            probe_specs: list[AgentLaunchSpec] = []
+            for idx, w in enumerate(workers):
+                wv = str(w["vendor"]).lower()
+                w_bin = fam_eng.get(f"agent-{wv}")
+                if not w_bin:
+                    raise ValueError(f"Missing franken-agent-{model.engine}-{wv} binary for worker {w['id']}.")
+                probe_specs.append(AgentLaunchSpec(
+                    vendor=wv, device_index=int(w.get("index", 0)),
+                    shm_name=f"franken_prof_{os.getpid()}_{idx}",
+                    slots=0, binary=Path(w_bin),
+                ))
+            if bool(pool.get("include_cpu", False)):
+                cpu_bin = fam_eng.get("agent-cpu")
+                if cpu_bin:
+                    probe_specs.append(AgentLaunchSpec(
+                        vendor="cpu", device_index=0,
+                        shm_name=f"franken_prof_{os.getpid()}_cpu",
+                        slots=max(16, int(pool.get("cpu_slots", 128) or 128)),
+                        binary=Path(cpu_bin),
+                    ))
+
+            out_path = pool_profile_path(self.config_dir, str(pool_id))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            model_path = Path(local["path"])
+            pack_arg = str(model_path.parent)
+            if model.engine == "q4-lite" and model.format == "strata":
+                tier = model.variant.split()[0].lower()
+                cand_pack = self.config_dir / "models" / "qwen4" / "main" / tier / "pack"
+                if cand_pack.is_dir():
+                    pack_arg = str(cand_pack)
+
+            cmd = [
+                str(prof_bin),
+                "--pack", pack_arg,
+                "--native", str(model_path),
+                "--out", str(out_path),
+                "--primary-vendor", str(primary["vendor"]).upper(),
+                "--primary-name", str(primary["name"]),
+                "--primary-vram-gib", f"{float(primary['vram_gib']):.2f}",
+            ]
+            for ps in probe_specs:
+                cmd.extend(["--agent", ps.shm_name])
+
+            env = dict(os.environ)
+            lib_dirs = [d for d in (self.settings.get("lib_dirs") or []) if Path(d).is_dir()]
+            if lib_dirs:
+                pvar = "PATH" if sys.platform.startswith("win") else (
+                    "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+                )
+                env[pvar] = os.pathsep.join(lib_dirs + ([env[pvar]] if env.get(pvar) else []))
+            for ps in probe_specs:
+                ps.env = dict(env)
+
+            self._profile_state = {
+                "running": True,
+                "pool_id": str(pool_id),
+                "profile_path": str(out_path),
+                "command": " ".join(cmd),
+                "log": f"$ {' '.join(cmd)}\n",
+                "rc": None,
+            }
+
+            def _run() -> None:
+                rc = 1
+                sup: AgentSupervisor | None = None
+                try:
+                    if probe_specs:
+                        sup = AgentSupervisor(
+                            probe_specs,
+                            pack_dir=str(model_path) if model.engine == "hy4" else pack_arg,
+                            native_gguf=str(model_path),
+                            engine=model.engine,
+                            repo_root=self.repo_root,
+                        )
+                        sup.start()
+                    proc = subprocess.Popen(
+                        cmd, cwd=str(self.repo_root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, encoding="utf-8", errors="replace", env=env,
+                    )
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        with self._lock:
+                            cur = self._profile_state["log"] + line
+                            self._profile_state["log"] = cur[-32000:] if len(cur) > 32000 else cur
+                    rc = proc.wait()
+                except Exception as exc:
+                    with self._lock:
+                        self._profile_state["log"] += f"\nProfiler error: {exc}\n"
+                finally:
+                    if sup is not None:
+                        sup.stop()
+                    with self._lock:
+                        self._profile_state["running"] = False
+                        self._profile_state["rc"] = rc
+
+            threading.Thread(target=_run, name="franken-studio-profiler", daemon=True).start()
+            return dict(self._profile_state)
+
     def read_logs(self) -> dict[str, Any]:
         out: dict[str, str] = {}
         with self._lock:
@@ -622,6 +773,14 @@ class StudioController:
                 self.settings["ram_limit_pct"],
                 self.settings.get("simulated_gpus") or [],
             )
+            profiles = {
+                str(p.get("id") or f"pool-{i + 1}"): read_profile_summary(
+                    Path(p["profile_path"]) if p.get("profile_path") else pool_profile_path(
+                        self.config_dir, str(p.get("id") or f"pool-{i + 1}")
+                    )
+                )
+                for i, p in enumerate(self.settings.get("pools") or [])
+            }
             return {
                 "ok": True,
                 "os": mem["os"],
@@ -633,6 +792,9 @@ class StudioController:
                 "local_engines": self.local_engines,
                 "settings": dict(self.settings),
                 "evaluation": eval_data,
+                "profiles": profiles,
+                "profiler_available": self._find_profiler_bin() is not None,
+                "profile_job": dict(self._profile_state),
                 "session": {
                     "running": alive,
                     "starting": self._starting and alive,
@@ -734,6 +896,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 key = str(body.get("model_key") or "")
                 dry = bool(body.get("dry_run", False))
                 self._send_json(200, {"ok": True, "install_job": ctrl.install_model(key, dry_run=dry)})
+                return
+            if path == "/api/profile-pool":
+                pid = str(body.get("pool_id") or "")
+                self._send_json(200, {"ok": True, "profile_job": ctrl.profile_pool(pid)})
                 return
             if path == "/api/quit":
                 self._send_json(200, {"ok": True})

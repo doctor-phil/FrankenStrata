@@ -203,6 +203,72 @@ def test_studio_http_api_state_and_evaluate(tmp_path: Path):
         t.join(timeout=2)
 
 
+def test_per_pool_cost_model_profiler_toggle_and_hw_profile_wiring(tmp_path: Path):
+    models_dir = tmp_path / "models"
+    (models_dir / "hy4").mkdir(parents=True)
+    (models_dir / "hy4" / "Hy4-Flash-SQ-64.strata").write_bytes(b"STRATA")
+    (models_dir / "hy4" / "Hy4-Flash-Engram-Q8.strata").write_bytes(b"ENGRAM")
+
+    ext = ".exe" if sys.platform.startswith("win") else ""
+    eng_dir = tmp_path / "engines" / "hy4-franken"
+    eng_dir.mkdir(parents=True)
+    (eng_dir / "BUILD.json").write_text('{"backend": "hip"}\n', encoding="utf-8")
+    for b in (f"strata-hy4{ext}", f"franken-agent-hy4-sycl{ext}", f"franken-agent-hy4-cpu{ext}", f"franken-profile{ext}"):
+        (eng_dir / b).write_bytes(b"bin")
+
+    local_models = discover_local_models([models_dir])
+    local_engines = discover_local_engines([tmp_path / "engines"], repo_root=tmp_path)
+    assert "profiler" in local_engines and local_engines["profiler"]["bin"].endswith(f"franken-profile{ext}")
+
+    gpus = [
+        {"id": "hip:0", "vendor": "hip", "index": 0, "name": "RX 7900 XTX", "vram_gib": 24.0},
+        {"id": "sycl:0", "vendor": "sycl", "index": 0, "name": "Arc Pro B70", "vram_gib": 32.0},
+    ]
+    base_pool = {
+        "id": "pool-1", "name": "Combined Hy4",
+        "gpus": ["hip:0", "sycl:0"], "primary_gpu": "hip:0",
+        "include_cpu": True, "cpu_slots": 128,
+        "model_key": "hy4/SQ-64", "context": 131072,
+    }
+
+    # Toggle OFF: no hw_profile wired, no warning.
+    cfg_off, warn_off = compile_pools_to_router_config(
+        [{**base_pool, "optimize_cost_model": False}],
+        gpus=gpus, local_models=local_models, local_engines=local_engines,
+        cache_root=tmp_path / "cache", log_dir=tmp_path / "logs",
+        prepare_artifacts=False, total_ram_bytes=64 * GIB, unified_memory=False,
+    )
+    assert "hw_profile" not in cfg_off["models"][0]["franken"]
+    assert not warn_off
+
+    # Toggle ON without existing profile: warns cleanly and falls back to online learning.
+    cfg_missing, warn_missing = compile_pools_to_router_config(
+        [{**base_pool, "optimize_cost_model": True}],
+        gpus=gpus, local_models=local_models, local_engines=local_engines,
+        cache_root=tmp_path / "cache", log_dir=tmp_path / "logs",
+        prepare_artifacts=False, total_ram_bytes=64 * GIB, unified_memory=False,
+    )
+    assert "hw_profile" not in cfg_missing["models"][0]["franken"]
+    assert any("no profile exists yet" in w for w in warn_missing)
+
+    # Toggle ON with saved profile JSON: wires exact hw_profile path into franken block.
+    prof_file = tmp_path / "cache" / "profiles" / "pool-1-hw-profile.json"
+    prof_file.parent.mkdir(parents=True, exist_ok=True)
+    prof_file.write_text(json.dumps({
+        "schema_version": 1, "timestamp_utc": "2026-12-17T00:00:00Z",
+        "cpu": {"ms_base": 0.04, "ms_per_expert": 0.05},
+        "gpus": [{"id": "/franken_hy4_0_sycl0", "vendor": "SYCL", "a_ipc_ms": 0.03, "b_per_expert_ms": 0.01}],
+    }), encoding="utf-8")
+    cfg_on, warn_on = compile_pools_to_router_config(
+        [{**base_pool, "optimize_cost_model": True}],
+        gpus=gpus, local_models=local_models, local_engines=local_engines,
+        cache_root=tmp_path / "cache", log_dir=tmp_path / "logs",
+        prepare_artifacts=False, total_ram_bytes=64 * GIB, unified_memory=False,
+    )
+    assert cfg_on["models"][0]["franken"]["hw_profile"] == str(prof_file)
+    assert not warn_on
+
+
 def test_install_scripts_present_and_well_formed():
     inst = REPO_ROOT / "franken" / "install"
     for name in ("install_windows.ps1", "install_windows.cmd", "install_linux.sh", "install_macos.sh", "README.md"):

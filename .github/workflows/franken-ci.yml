@@ -10,6 +10,8 @@ on:
       - "engine/sycl/CMakeLists.txt"
       - "engine/src/ling32/**"
       - "terminal/tests/terminal/test_franken_launcher.py"
+      - "terminal/tests/terminal/test_franken_router.py"
+      - "terminal/tests/terminal/test_franken_app.py"
       - ".github/workflows/franken-ci.yml"
   pull_request:
     paths:
@@ -19,6 +21,8 @@ on:
       - "engine/sycl/CMakeLists.txt"
       - "engine/src/ling32/**"
       - "terminal/tests/terminal/test_franken_launcher.py"
+      - "terminal/tests/terminal/test_franken_router.py"
+      - "terminal/tests/terminal/test_franken_app.py"
       - ".github/workflows/franken-ci.yml"
   workflow_dispatch:
 
@@ -29,6 +33,7 @@ jobs:
   franken-cpu-tests:
     name: FrankenStrata (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
