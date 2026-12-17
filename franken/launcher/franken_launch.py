@@ -44,6 +44,7 @@ class DiscoveredGpu:
     pci_id: str = ""
     drm_card: str = ""
     discrete: bool = True
+    is_display: bool = False
 
 
 @dataclass
@@ -284,7 +285,7 @@ def _discover_gpus_windows(
             try:
                 r = subprocess.run(
                     [ps, "-NoProfile", "-Command",
-                     "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,PNPDeviceID | ConvertTo-Json -Compress"],
+                     "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,PNPDeviceID,CurrentHorizontalResolution | ConvertTo-Json -Compress"],
                     capture_output=True, text=True, timeout=6, check=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
@@ -330,9 +331,10 @@ def _discover_gpus_windows(
             discrete = ("radeon(tm) graphics" not in low) and (vram == 0 or vram >= (2 << 30))
         idx = vendor_counts[v]
         vendor_counts[v] += 1
+        is_disp = bool(ctrl.get("CurrentHorizontalResolution"))
         gpus.append(DiscoveredGpu(
             vendor=v, index=idx, name=name or f"{v.upper()} GPU {idx}",
-            vram_bytes=vram, driver=v, pci_id=pnp, discrete=discrete,
+            vram_bytes=vram, driver=v, pci_id=pnp, discrete=discrete, is_display=is_disp,
         ))
 
     return gpus

@@ -381,6 +381,13 @@ def compile_pools_to_router_config(
                 "--draft", "dfly2",
                 "--ram-experts-gb", str(budget.hy4_ram_experts_gb),
             ]
+            # On Windows, keep >=4.5 GiB free on a display-driving primary GPU so opening
+            # hardware-accelerated browsers/apps never triggers WDDM VRAM->RAM eviction freezes.
+            if sys.platform.startswith("win") and primary.get("is_display"):
+                p_vram = float(primary.get("vram_gib", 0.0))
+                if p_vram >= 16.0:
+                    vram_exp_cap = max(4.0, round(p_vram - 12.5, 1))
+                    engine_args.extend(["--vram-experts-gb", f"{vram_exp_cap:.1f}"])
             if engram:
                 engine_args.extend(["--engram", engram, "--engram-cache-mib", "512"])
             tokenizer_path = str(tok_dir)

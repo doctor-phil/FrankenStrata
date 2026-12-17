@@ -334,6 +334,7 @@ class StudioController:
                     "vram_gib": round(g.vram_bytes / (1024 ** 3), 2),
                     "driver": g.driver,
                     "discrete": g.discrete,
+                    "is_display": getattr(g, "is_display", False),
                     "simulated": False,
                 }
                 for g in raw_gpus
