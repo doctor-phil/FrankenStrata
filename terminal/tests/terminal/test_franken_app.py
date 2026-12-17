@@ -28,6 +28,7 @@ from franken.launcher.ram_governor import (
     clamp_ram_limit_pct,
     compute_pool_budgets,
     linux_cgroup_prefix,
+    should_trim_process,
     system_memory_info,
 )
 
@@ -51,6 +52,12 @@ def test_ram_budget_math_splits_across_simultaneous_pools():
     assert clamp_ram_limit_pct(5) == 25
     assert clamp_ram_limit_pct(100) == 95
     assert clamp_ram_limit_pct(None) == DEFAULT_RAM_LIMIT_PCT
+
+    # Trim safety guard: trims Qwen4 clean mmap bloat (WS >> Private),
+    # never pages out Hy4 private VirtualAlloc arena or GPU workers (WS <= Private).
+    assert should_trim_process(30 * GIB, 9 * GIB) is True
+    assert should_trim_process(21 * GIB, 38 * GIB) is False
+    assert should_trim_process(0, 26 * GIB) is False
 
 
 def test_ram_budget_unified_memory_mac():

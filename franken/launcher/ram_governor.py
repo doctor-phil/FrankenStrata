@@ -297,6 +297,38 @@ def descendant_pids(root_pids: Iterable[int], *, include_roots: bool = True) -> 
     return order
 
 
+def process_memory_bytes(pid: int) -> tuple[int, int]:
+    """Returns `(working_set_bytes, private_bytes)` for `pid` (`(0, 0)` if exited)."""
+    if pid <= 0:
+        return 0, 0
+    if sys.platform.startswith("win"):
+        h = _K32.OpenProcess(_PROCESS_QUERY_INFORMATION | _PROCESS_VM_READ, False, int(pid))
+        if not h:
+            return 0, 0
+        try:
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+            if _PSAPI.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                return int(pmc.WorkingSetSize), int(pmc.PagefileUsage)
+            return 0, 0
+        finally:
+            _K32.CloseHandle(h)
+    ws = process_working_set_bytes(pid)
+    return ws, ws
+
+
+def should_trim_process(ws_bytes: int, private_bytes: int, *, min_mapped_bytes: int = GIB) -> bool:
+    """True only when a process holds substantial clean file-mapped bloat (`WS - Private`).
+
+    On Windows, calling `EmptyWorkingSet` on a process whose working set is purely
+    private dirty RAM (`VirtualAlloc` expert arenas like Hy4, or GPU workers) forces
+    active pages into the Modified Page List / pagefile and tanks throughput. By
+    contrast, trimming clean `MapViewOfFile` bloat (`WS > Private + 1 GiB`, like Qwen4)
+    evicts already-in-VRAM file pages cleanly to OS Standby Cache with zero disk I/O.
+    """
+    return int(ws_bytes) > int(private_bytes) + int(min_mapped_bytes)
+
+
 def process_working_set_bytes(pid: int) -> int:
     """Returns current physical RAM working set / RSS of `pid` in bytes (0 if exited)."""
     if pid <= 0:
@@ -331,11 +363,13 @@ def process_working_set_bytes(pid: int) -> int:
         return 0
 
 
-def trim_process_tree(root_pids: Iterable[int]) -> int:
+def trim_process_tree(root_pids: Iterable[int], *, min_mapped_bytes: int = GIB) -> int:
     """Trims dead file-mapped pages from managed Windows processes to Standby Cache.
 
-    Returns the number of processes trimmed. No-op (returns 0) on POSIX where
-    the OS/engine already uses `madvise(MADV_DONTNEED)` or cgroups.
+    Only trims processes whose working set exceeds private commit by at least
+    `min_mapped_bytes`, protecting private `VirtualAlloc` arenas (e.g. Hy4 CPU
+    experts) and GPU agent workers from being paged out to `pagefile.sys`.
+    Returns the number of processes trimmed. No-op (returns 0) on POSIX.
     """
     if not sys.platform.startswith("win"):
         return 0
@@ -343,6 +377,9 @@ def trim_process_tree(root_pids: Iterable[int]) -> int:
     trimmed = 0
     for pid in pids:
         if pid == os.getpid():
+            continue
+        ws, priv = process_memory_bytes(pid)
+        if not should_trim_process(ws, priv, min_mapped_bytes=min_mapped_bytes):
             continue
         h = _K32.OpenProcess(_PROCESS_ALL_WS, False, pid)
         if not h:
@@ -362,20 +399,24 @@ def apply_hard_working_set_cap(
 ) -> int:
     """Applies a physical RAM working-set hard ceiling on Windows (`QUOTA_LIMITS_HARDWS_MAX_ENABLE`).
 
-    Unlike `JOB_OBJECT_LIMIT_JOB_MEMORY`, this caps *only* physical system RAM
-    held in the process's working set and never counts WDDM GPU VRAM commit, so
-    multi-GPU models never false-OOM while strictly obeying the user's RAM slider.
+    Only caps processes that carry clean file-mapped working-set bloat (`WS > Private`)
+    and never sets a ceiling below `private_bytes + 2 GiB`, preventing Windows from
+    paging active private `VirtualAlloc` arenas or GPU workers to disk.
     """
     if not sys.platform.startswith("win") or max_ws_bytes <= 0:
         return 0
-    min_ws = max(16 * MIB, min(int(min_ws_bytes), int(max_ws_bytes) // 2))
-    max_ws = max(min_ws + 16 * MIB, int(max_ws_bytes))
     pids = descendant_pids(root_pids, include_roots=True)
     capped = 0
     flags = _QUOTA_LIMITS_HARDWS_MAX_ENABLE | _QUOTA_LIMITS_HARDWS_MIN_DISABLE
     for pid in pids:
         if pid == os.getpid():
             continue
+        ws, priv = process_memory_bytes(pid)
+        if not should_trim_process(ws, priv, min_mapped_bytes=512 * MIB):
+            continue
+        effective_max = max(int(max_ws_bytes), int(priv) + 2 * GIB)
+        min_ws = max(16 * MIB, min(int(min_ws_bytes), effective_max // 2))
+        max_ws = max(min_ws + 16 * MIB, effective_max)
         h = _K32.OpenProcess(_PROCESS_ALL_WS, False, pid)
         if not h:
             continue
@@ -642,7 +683,10 @@ class RamGovernor:
             with self._lock:
                 self._hard_capped_pids = capped
 
-        if roots and (force_trim or (do_trim and (over_sys or over_managed))):
+        with self._lock:
+            since_last = time.time() - self._last_trim_at
+        can_auto_trim = do_trim and (over_sys or over_managed) and since_last >= 15.0
+        if roots and (force_trim or can_auto_trim):
             trimmed = trim_process_tree(roots)
             if trimmed > 0:
                 after_ws = sum(process_working_set_bytes(p) for p in descendant_pids(roots, include_roots=True))
