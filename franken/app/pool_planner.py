@@ -128,6 +128,8 @@ def compile_pools_to_router_config(
     log_dir: Path | None = None,
     extra_lib_dirs: Sequence[str] = (),
     prepare_artifacts: bool = True,
+    total_ram_bytes: int | None = None,
+    unified_memory: bool | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Compiles user-defined hardware pools into a `franken_router.py` config dict.
 
@@ -138,12 +140,14 @@ def compile_pools_to_router_config(
         raise ValueError("Add at least one hardware pool before launching.")
 
     mem = system_memory_info()
+    ram_bytes = int(total_ram_bytes) if total_ram_bytes is not None else (mem["total_bytes"] or (64 * 1024 ** 3))
+    is_unified = bool(mem["unified_memory"]) if unified_memory is None else bool(unified_memory)
     pct = clamp_ram_limit_pct(ram_limit_pct)
     budget = compute_pool_budgets(
-        mem["total_bytes"] or (64 * 1024 ** 3),
+        ram_bytes,
         pct,
         num_simultaneous_pools=len(pools),
-        unified_memory=mem["unified_memory"],
+        unified_memory=is_unified,
     )
 
     gpu_by_id = {str(g["id"]): g for g in gpus}
@@ -178,7 +182,7 @@ def compile_pools_to_router_config(
             include_cpu=include_cpu,
             ram_budget_gib=budget.per_pool_ram_gib,
             preferred_primary=preferred_primary,
-            unified_memory=mem["unified_memory"],
+            unified_memory=is_unified,
         )
         if not fit.fits:
             raise ValueError(f"Pool '{pool_name}' ({model.family_title} {model.variant}): {fit.reason}")

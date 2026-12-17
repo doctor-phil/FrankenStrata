@@ -111,6 +111,7 @@ def test_three_gpu_custom_two_pool_compilation(tmp_path: Path):
     ext = ".exe" if sys.platform.startswith("win") else ""
     eng_dir = tmp_path / "engines"
     (eng_dir / "hy4-franken").mkdir(parents=True)
+    (eng_dir / "hy4-franken" / "BUILD.json").write_text('{"backend": "hip"}\n', encoding="utf-8")
     for b in (f"strata-hy4{ext}", f"franken-agent-hy4-sycl{ext}", f"franken-agent-hy4-cpu{ext}"):
         (eng_dir / "hy4-franken" / b).write_bytes(b"bin")
     (eng_dir / "inkling-cuda").mkdir(parents=True)
@@ -141,10 +142,19 @@ def test_three_gpu_custom_two_pool_compilation(tmp_path: Path):
         },
     ]
 
+    # Tight 16 GiB host at 75% split across 2 simultaneous pools must reject Hy4 spill cleanly.
+    with pytest.raises(ValueError, match="host RAM"):
+        compile_pools_to_router_config(
+            pools, gpus=gpus, local_models=local_models, local_engines=local_engines,
+            ram_limit_pct=75, cache_root=tmp_path / "cache", log_dir=tmp_path / "logs",
+            prepare_artifacts=False, total_ram_bytes=16 * GIB, unified_memory=False,
+        )
+
+    # 64 GiB discrete 3-GPU workstation compiles both simultaneous pools cleanly.
     cfg, warnings = compile_pools_to_router_config(
         pools, gpus=gpus, local_models=local_models, local_engines=local_engines,
         ram_limit_pct=75, cache_root=tmp_path / "cache", log_dir=tmp_path / "logs",
-        prepare_artifacts=False,
+        prepare_artifacts=False, total_ram_bytes=64 * GIB, unified_memory=False,
     )
     assert not warnings
     assert cfg["ram_limit_pct"] == 75
