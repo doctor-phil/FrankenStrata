@@ -152,7 +152,7 @@ private:
     };
 
     bool check_heartbeat_alive();
-    uint64_t compute_deadline_ns() const;
+    uint64_t compute_deadline_ns(int64_t n_tok = 1, int32_t n_distinct = 1) const;
     void record_latency_ns(uint64_t lat_ns);
     void mark_dead(const char* reason);
     void drain_error_acks();

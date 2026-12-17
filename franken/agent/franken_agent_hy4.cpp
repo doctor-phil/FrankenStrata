@@ -114,11 +114,17 @@ public:
         }
         if (!loaded.empty()) {
             const size_t index = key(loaded.front().first, loaded.front().second);
-            std::vector<float> x(ha::kDim, 0), y(ha::kDim);
-            const std::vector<ha::Job> jobs{{resident_[index],
-                reader_.expert_directory()[size_t(dir_index_[index])], 0}};
-            try { device_->compute(jobs, x.data(), 1, y.data()); }
-            catch (const std::exception& e) { err = e.what(); return false; }
+            const auto& ent = reader_.expert_directory()[size_t(dir_index_[index])];
+            std::vector<float> x(8 * ha::kDim, 0.0f), y(8 * ha::kDim);
+            // Warm every grouped multi-token kernel template (NT=1,2,4,8) before OPEN_ACK
+            // so first prefill or DFly2 verify never triggers a mid-generation JIT stall.
+            for (int nt : {1, 2, 4, 8}) {
+                std::vector<ha::Job> jobs;
+                jobs.reserve(size_t(nt));
+                for (int t = 0; t < nt; ++t) jobs.push_back({resident_[index], ent, t});
+                try { device_->compute(jobs, x.data(), nt, y.data()); }
+                catch (const std::exception& e) { err = e.what(); return false; }
+            }
         }
         return true;
     }
