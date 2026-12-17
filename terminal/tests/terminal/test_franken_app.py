@@ -187,7 +187,7 @@ def test_studio_http_api_state_and_evaluate(tmp_path: Path):
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
             html = r.read().decode("utf-8")
             assert "FrankenStrata Studio" in html
-            assert "Hard RAM Limit" in html
+            assert "RAM safety budget" in html
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5) as r:
             st = json.load(r)
             assert st["ok"] is True

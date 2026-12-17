@@ -81,7 +81,7 @@ pre{background:#0b0f14;border:1px solid var(--border);border-radius:8px;padding:
   <header>
     <div>
       <h1>FrankenStrata Studio <span id="osBadge" class="pill blue">detecting…</span></h1>
-      <div class="sub">Build arbitrary multi-GPU / CPU hardware pools, pick from all Strata-supported models, and hard-cap system RAM without throttling speed.</div>
+      <div class="sub">Build hardware pools, choose models, and set a RAM safety budget.</div>
     </div>
     <div class="row">
       <button class="btn sm" onclick="rescan()">Rescan Hardware</button>
@@ -125,14 +125,15 @@ pre{background:#0b0f14;border:1px solid var(--border);border-radius:8px;padding:
         <span id="ramReclaimed" class="sub"></span>
       </div>
       <div class="slider-row">
-        <span style="font-size:12px;white-space:nowrap">Hard RAM Limit:</span>
+        <span style="font-size:12px;white-space:nowrap">RAM safety budget:</span>
         <input id="ramSlider" type="range" min="25" max="95" step="1" value="75" oninput="onRamSlide(this.value)" onchange="onRamCommit(this.value)">
         <strong id="ramSliderVal" style="min-width:44px;text-align:right">75%</strong>
       </div>
       <div class="field-row" style="margin-top:8px">
         <label><input id="chkTrim" type="checkbox" checked onchange="saveSettings()"> Auto post-load &amp; watchdog working-set trim</label>
-        <label><input id="chkHardCap" type="checkbox" checked onchange="saveSettings()"> OS hard working-set cap</label>
+        <label><input id="chkHardCap" type="checkbox" checked onchange="saveSettings()"> Stop pools if system RAM reaches the budget</label>
       </div>
+      <div class="sub" style="margin-top:6px">This is a monitored cutoff, not a system-wide OS memory cap. Reaching it stops active models, including running requests.</div>
     </div>
   </div>
 
@@ -268,10 +269,10 @@ function renderHeaderAndRam(){
 
   const wsTxt = rg && rg.managed_ws_gib != null ? ` • Engines WS: ${rg.managed_ws_gib} GiB` : '';
   document.getElementById('ramText').textContent =
-    `Used ${used} / ${tot} GiB (${usedPct}%) • Hard Cap: ${limGib} GiB (keeping ${keepGib} GiB free)${wsTxt}`;
+    `Used ${used} / ${tot} GiB (${usedPct}%) • Safety budget: ${limGib} GiB (${keepGib} GiB headroom)${wsTxt}`;
   document.getElementById('ramReclaimed').textContent =
     rg && rg.trims_performed > 0 ? `Trims: ${rg.trims_performed} (reclaimed ${rg.total_reclaimed_gib} GiB)` : '';
-  document.getElementById('ramModePill').textContent = rg ? rg.mode : (os === 'windows' ? 'WS-trim + hard-cap' : os);
+  document.getElementById('ramModePill').textContent = rg?.safety_stop_reason ? 'Stopped: RAM budget' : (rg?.safety_stop_enabled ? 'RAM cutoff active' : 'Not running');
   document.getElementById('chkTrim').checked = !!s.ram_trim_enabled;
   document.getElementById('chkHardCap').checked = !!s.ram_hard_cap;
 }
@@ -306,7 +307,8 @@ function renderLive(){
   btnL.disabled = sess.starting;
   btnL.textContent = sess.starting ? 'Loading Models…' : (sess.running ? 'Relaunch Pools' : 'Launch All Pools');
 
-  if(sess.last_error) showBanner(sess.last_error, 'err');
+  if(sess.router_status?.ram_governor?.safety_stop_reason) showBanner(sess.router_status.ram_governor.safety_stop_reason, 'err');
+  else if(sess.last_error) showBanner(sess.last_error, 'err');
   else if(sess.warnings && sess.warnings.length) showBanner(sess.warnings.join(' | '), 'warn');
 
   if(!sess.running){

@@ -619,7 +619,21 @@ For an interactive pool builder across **Windows**, **Linux (Ubuntu)**, and **ma
 - **Linux (Ubuntu/Debian/Fedora/Arch):** `sh franken/install/install_linux.sh`
 - **macOS (Apple Silicon):** `sh franken/install/install_macos.sh`
 
-Studio lets you group 1..N GPUs (+ optional CPU tiers) into separate or combined pools, select from all Strata-supported models that fit each pool (downloaded or not), and set a **System RAM Hard Limit** slider (`--ram-limit-pct`, default 75%). On Windows, `franken/launcher/ram_governor.py` trims already-in-VRAM file-mapped pages to OS Standby Cache right after load (`EmptyWorkingSet`) and applies a physical working-set hard cap (`QUOTA_LIMITS_HARDWS_MAX_ENABLE`) without counting WDDM VRAM commit; on Linux it uses user cgroup v2 `MemoryHigh`/`MemoryMax` when available; on macOS it applies unified-memory-safe budgets.
+Studio lets you group GPUs into pools and set a **RAM safety budget**
+(`--ram-limit-pct`, default 75%). With `ram_hard_cap` enabled, reaching that
+percentage of total physical system RAM stops the router's managed pools,
+including active requests. The error appears in pool status and the Studio
+banner. Automatic reload stays blocked until the router is relaunched.
+
+This is a sampled emergency cutoff, not an OS-enforced global memory cap.
+Windows working-set limits do not include all driver memory, and GPU allocations
+can move into system RAM while idle. A Windows B70 capture reproduced this with
+no browser or inference: dedicated GPU residency fell as host RAM grew.
+Neither smaller display-GPU allocations nor short successful chat tests prove
+idle stability. Other apps can also consume RAM, and sampling may briefly
+overshoot the budget. The stop protects headroom; it does not repair driver
+eviction or promise unchanged performance. Configs without `ram_limit_pct`
+retain their previous stop behavior.
 
 ### 4.3 Connecting Clients (Copilot App, Claude Code, OpenCode)
 

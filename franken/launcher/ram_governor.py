@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Cross-OS system RAM governor and hard working-set cap for FrankenStrata.
+"""Cross-OS RAM budgeting, selected working-set controls, and a latched safety stop.
 
-Solves Windows memory-mapped model bloat (where already-in-VRAM `.strata`/`.gguf`
-experts stay pinned in active process working sets and push Windows into Modified
-Page List / pagefile thrashing) without hurting inference speed or blocking
-concurrent multi-model serving:
+The percentage is a monitored system-RAM budget, not an OS-enforced global cap.
+Windows can migrate idle GPU allocations into host memory independently of the
+engine's allocation budgets. When configured, the safety callback stops managed
+pools at the budget, including active requests; sampling can briefly overshoot.
+Working-set controls alone cannot bound GPU-driver memory or guarantee speed.
 
 - Windows:
   1. Immediately trims managed engine/worker working sets (`EmptyWorkingSet`)
@@ -14,8 +15,7 @@ concurrent multi-model serving:
   2. Applies an OS-enforced physical working-set ceiling
      (`SetProcessWorkingSetSizeEx` with `QUOTA_LIMITS_HARDWS_MAX_ENABLE`)
      proportional to the user's RAM limit slider. Unlike `JOB_OBJECT_LIMIT_JOB_MEMORY`,
-     this caps *only* physical host RAM resident in each process's working set and
-     never false-triggers on WDDM GPU VRAM commit charge.
+     this controls selected per-process working sets, not total system RAM.
   3. Continuously monitors system RAM and managed working sets, trimming cold
      mapped pages back to Standby whenever RAM approaches the user's ceiling.
 - Linux:
@@ -30,6 +30,7 @@ concurrent multi-model serving:
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import platform
 import shutil
@@ -516,8 +517,8 @@ def compute_pool_budgets(
 ) -> PoolRamBudget:
     """Divides the user's hard RAM percentage ceiling cleanly across N concurrent pools.
 
-    Preserves performance while guaranteeing the OS always keeps `(100 - ram_limit_pct)%`
-    free headroom so Windows never stalls on Modified Page List / pagefile thrashing.
+    These are allocation targets, not a guarantee of free system RAM. Driver
+    backing, idle GPU eviction, and other apps must be covered by the safety stop.
     """
     pct = clamp_ram_limit_pct(ram_limit_pct)
     n_pools = max(1, int(num_simultaneous_pools))
@@ -566,7 +567,7 @@ def compute_pool_budgets(
 # ---------------------------------------------------------------------------
 
 class RamGovernor:
-    """Monitors live RAM usage and enforces the user's hard RAM ceiling across child pools."""
+    """Monitors RAM budgets, with an optional latched emergency stop for managed pools."""
 
     def __init__(
         self,
@@ -576,6 +577,7 @@ class RamGovernor:
         trim_enabled: bool = True,
         hard_cap_enabled: bool = True,
         poll_interval_s: float = 2.0,
+        on_limit_exceeded: Callable[[str], None] | None = None,
     ) -> None:
         self._get_root_pids = get_root_pids
         self._lock = threading.Lock()
@@ -591,6 +593,8 @@ class RamGovernor:
         self._total_reclaimed_gib = 0.0
         self._hard_capped_pids = 0
         self._last_managed_ws_bytes = 0
+        self._on_limit_exceeded = on_limit_exceeded
+        self._limit_stop_reason = ""
 
     @property
     def limit_pct(self) -> int:
@@ -672,6 +676,22 @@ class RamGovernor:
 
         total_bytes = info["total_bytes"]
         limit_bytes = int(total_bytes * (pct / 100.0)) if total_bytes > 0 else 0
+        if roots and do_cap and limit_bytes and info["used_bytes"] >= limit_bytes and self._on_limit_exceeded:
+            with self._lock:
+                first_stop = not self._limit_stop_reason
+                if first_stop:
+                    self._limit_stop_reason = (
+                        f"RAM safety stop: system usage reached {info['used_gib']:.2f} GiB "
+                        f"(budget {limit_bytes / GIB:.2f} GiB, {pct}%). "
+                        "Pools were stopped to protect the desktop. Automatic reload is disabled; "
+                        "reduce the allocation or resolve the GPU residency issue before relaunching."
+                    )
+                reason = self._limit_stop_reason
+            if first_stop:
+                self._on_limit_exceeded(reason)
+                with self._lock:
+                    self._last_managed_ws_bytes = 0
+            return self.snapshot()
         # Trigger proactive trim slightly below the hard limit (at 95% of slider or >= limit_pct)
         # so Windows never reaches Modified Page List saturation.
         over_sys = total_bytes > 0 and info["used_pct"] >= max(20.0, pct - 3.0)
@@ -706,7 +726,7 @@ class RamGovernor:
             try:
                 self.enforce_once(force_trim=False)
             except Exception:
-                pass
+                logging.getLogger(__name__).exception("FrankenStrata RAM governor failed")
 
     def snapshot(
         self,
@@ -725,10 +745,11 @@ class RamGovernor:
             managed_ws = self._last_managed_ws_bytes
             trim_on = self._trim_enabled
             cap_on = self._hard_cap_enabled
+            stop_reason = self._limit_stop_reason
         lim_b = limit_bytes if limit_bytes is not None else int(info["total_bytes"] * (pct / 100.0))
         osn = info["os"]
         mode = (
-            "windows-workingset-trim+hardcap"
+            "windows-ram-budget+working-set-controls"
             if osn == "windows"
             else ("macos-unified-budget" if osn == "macos" else "linux-cgroup+budget")
         )
@@ -750,4 +771,6 @@ class RamGovernor:
             "last_reclaimed_gib": last_rec,
             "total_reclaimed_gib": tot_rec,
             "last_trim_at": last_trim or None,
+            "safety_stop_enabled": cap_on and self._on_limit_exceeded is not None,
+            "safety_stop_reason": stop_reason or None,
         }

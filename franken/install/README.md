@@ -49,7 +49,11 @@ Creates:
 
 - **Flexible N-GPU / CPU Pool Builder:** Group any subset of GPUs (plus optional CPU workers) into 1 combined pool, separate per-GPU pools, or arbitrary multi-pool layouts (for example, GPU 0 + GPU 1 in Pool 1 and GPU 2 in Pool 2).
 - **All Strata-Supported Models:** Browse and fit-check every Strata model family (`Qwen4-35B-A3B`, `Inkling-2-Mini`, `Hy4-Flash`, `Qwen3.8-Flash-Next`, `Ling-3.2-Air`, `Qwen3.6-35B-A3B`, `Ornith-1.5-35B-A3B`), including models not yet downloaded, with inline Strata download support.
-- **System RAM Governor & Hard Limit Slider (25%–95%, default 75%):**
-  - **Windows:** Evicts dead already-in-VRAM file-mapped pages to OS Standby Cache right after each model loads (`EmptyWorkingSet`) and applies an OS physical working-set hard cap (`SetProcessWorkingSetSizeEx` with `QUOTA_LIMITS_HARDWS_MAX_ENABLE`) without counting WDDM GPU VRAM commit, preventing Modified Page List / pagefile freezes while keeping full decode speed and simultaneous multi-model hosting.
-  - **Linux:** Uses user cgroup v2 `MemoryHigh`/`MemoryMax` (`systemd-run --user --scope`) when available alongside engine RAM budgets.
-  - **macOS:** Uses unified-memory-aware RAM/VRAM budgeting without double-counting Apple Silicon memory.
+- **RAM safety budget (25%–95%, default 75%):** With the stop option enabled,
+  reaching the budget stops managed pools and blocks automatic reload until
+  relaunch. This includes active requests. It is a monitored cutoff, not a
+  system-wide OS memory cap; usage may briefly overshoot between samples.
+  Windows GPU-driver memory can migrate into RAM while models are idle.
+  Per-process working-set controls do not prevent that migration.
+  Linux cgroup limits (when available) and macOS unified-memory estimates
+  supplement allocation planning but do not guarantee performance or free RAM.

@@ -180,6 +180,7 @@ class MultiModelSupervisor:
         self._lock = threading.RLock()
         self._children: dict[str, _ManagedChild] = {}
         self._order: list[str] = []
+        self._ram_stop_reason = ""
         for e in entries:
             if e.id in self._children:
                 raise ValueError(f"duplicate model id: {e.id}")
@@ -190,6 +191,7 @@ class MultiModelSupervisor:
             limit_pct=self.ram_limit_pct,
             trim_enabled=self.ram_trim_enabled,
             hard_cap_enabled=self.ram_hard_cap,
+            on_limit_exceeded=self._stop_for_ram_budget if self._explicit_ram_limit else None,
         )
         self.ram_governor.start()
 
@@ -200,6 +202,17 @@ class MultiModelSupervisor:
                 for c in self._children.values()
                 if c.proc is not None and c.proc.poll() is None and c.state in ("loaded", "loading")
             ]
+
+    def _stop_for_ram_budget(self, reason: str) -> None:
+        print(reason, file=sys.stderr, flush=True)
+        with self._lock:
+            self._ram_stop_reason = reason
+            for child in self._children.values():
+                if child.proc is not None:
+                    self._cleanup_child(child)
+                    child.state = "error"
+                    child.last_error = reason
+                    child.loaded_at = 0.0
 
     def model_ids(self) -> list[str]:
         return list(self._order)
@@ -397,6 +410,8 @@ class MultiModelSupervisor:
             child = self._children.get(model_id)
             if child is None:
                 return False, f"unknown model '{model_id}'"
+            if self._ram_stop_reason:
+                return False, self._ram_stop_reason
             if child.state == "loaded" and child.proc is not None and child.proc.poll() is None:
                 return True, "already loaded"
             # Identify overlapping-GPU active models to unload before spawning this one.
@@ -411,6 +426,8 @@ class MultiModelSupervisor:
             self.unload_model(cid)
 
         with self._lock:
+            if self._ram_stop_reason:
+                return False, self._ram_stop_reason
             if child.state == "loaded" and child.proc is not None and child.proc.poll() is None:
                 return True, "already loaded"
             child.state = "loading"
@@ -438,6 +455,8 @@ class MultiModelSupervisor:
             time.sleep(0.1)
 
         with self._lock:
+            if self._ram_stop_reason:
+                return False, self._ram_stop_reason
             if ready and proc.poll() is None:
                 child.state = "loaded"
                 child.loaded_at = time.time()

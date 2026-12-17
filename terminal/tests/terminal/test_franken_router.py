@@ -167,6 +167,62 @@ def router_env(tmp_path: Path):
         th.join(timeout=3)
 
 
+@pytest.mark.parametrize(
+    "limit_pct,enabled,should_stop",
+    [(75, True, True), (75, False, False), (None, True, False)],
+)
+def test_ram_budget_stops_owned_pools_and_blocks_reload(
+    tmp_path, monkeypatch, limit_pct, enabled, should_stop,
+):
+    child_py = tmp_path / "mock_child.py"
+    child_py.write_text(_MOCK_CHILD_SCRIPT, encoding="utf-8")
+    entries = [
+        ModelEntry.from_dict({
+            "id": f"pool-{i}", "gpus": [f"hip:{i}"], "preload": True,
+            "command": [sys.executable, str(child_py), "{port}", f"POOL{i}"],
+            "startup_timeout_s": 15,
+        })
+        for i in range(2)
+    ]
+    sup = MultiModelSupervisor(entries, ram_limit_pct=limit_pct, ram_hard_cap=enabled)
+    sup.ram_governor.stop()
+    gib = 1024 ** 3
+    usage = {
+        "os": sys.platform, "unified_memory": False,
+        "total_bytes": 64 * gib, "available_bytes": 17 * gib, "used_bytes": 47 * gib,
+        "total_gib": 64, "available_gib": 17, "used_gib": 47, "used_pct": 73.4375,
+    }
+    monkeypatch.setattr("franken.launcher.ram_governor.system_memory_info", lambda: dict(usage))
+    try:
+        sup.preload_all()
+        assert sup.status_snapshot()["loaded_count"] == 2
+        processes = [sup._children[mid].proc for mid in sup.model_ids()]
+        sup.ram_governor.enforce_once()
+        assert all(proc.poll() is None for proc in processes)
+
+        # Cross the configured global physical-RAM threshold while both pools are idle.
+        usage.update(available_bytes=16 * gib, used_bytes=48 * gib,
+                     available_gib=16, used_gib=48, used_pct=75)
+        sup.ram_governor.enforce_once()
+        snap = sup.status_snapshot()
+        if should_stop:
+            assert all(proc.poll() is not None for proc in processes)
+            assert snap["loaded_count"] == 0
+            assert all(m["state"] == "error" and "RAM safety stop" in m["last_error"] for m in snap["models"])
+            assert snap["ram_governor"]["safety_stop_reason"]
+            # Recovering RAM must not cause the next chat request to reload the pools.
+            usage.update(available_bytes=54 * gib, used_bytes=10 * gib,
+                         available_gib=54, used_gib=10, used_pct=15.625)
+            assert sup.acquire_port("pool-0")[0] is None
+            assert not sup.load_model("pool-1")[0]
+            assert sup._active_root_pids() == []
+        else:
+            assert snap["loaded_count"] == 2
+            assert all(proc.poll() is None for proc in processes)
+    finally:
+        sup.shutdown_all()
+
+
 def test_models_status_and_dashboard(router_env) -> None:
     port, _ = router_env
 
