@@ -290,7 +290,7 @@ def _discover_gpus_windows(
                 if r.returncode == 0 and r.stdout.strip():
                     data = json.loads(r.stdout.strip())
                     controllers = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
-            except (OSError, json.JSONDecodeError):
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
                 pass
 
     for ctrl in controllers:
