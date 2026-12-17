@@ -1,6 +1,6 @@
 # FrankenStrata
 
-Cross-OS, cross-vendor multi-GPU expert tiering and concurrent multi-model routing for Strata (`v0.2.31` / engine `0.1.80`).
+Cross-OS, cross-vendor multi-GPU expert tiering and concurrent multi-model routing for Strata (`v0.2.33` / engine `0.1.83`).
 
 - **Single-model mixed-vendor VRAM pooling (`--franken-agent`, `strata franken`):** One primary engine process dispatches expert rows to standalone per-vendor agent processes over shared memory. Because every GPU runtime (HIP, SYCL, CUDA, Metal, CPU) runs in its own OS process, vendor libraries never share an address space.
 - **Concurrent multi-vendor serving (`strata franken serve-multi`):** One OpenAI + Anthropic HTTP endpoint supervises multiple Strata child servers across disjoint or overlapping GPUs, running disjoint models in parallel with zero blocking and automatically draining/swapping on GPU overlap, plus a self-contained web dashboard at `GET /`.
@@ -26,7 +26,7 @@ Cross-OS, cross-vendor multi-GPU expert tiering and concurrent multi-model routi
 | `strata-ling32` | `franken-agent-ling32-{hip,cuda,sycl,cpu}` (`ling32`) | Ling-3.2-Air (104B MoE, 40×512 `.strata`) | Linux HIP + CPU fixture parity (12/12 exact); HIP + SYCL AOT compiled | Ubuntu, Windows, macOS | Full 104B `.strata` live GPU run, CUDA/Windows/macOS GPU |
 | `strata-inkling` | `franken-agent-inkling-{hip,sycl,cpu}` (`inkling`) | Inkling-2-Mini (`.strata` v1.1) | Linux RX 7900 XTX HIP + Arc Pro B70 SYCL live concurrent `serve-multi` (`1.64 s` wall vs `2.74 s` serial) | Ubuntu, Windows, macOS | Cross-vendor pooled `--franken-agent` live run, CUDA/Windows/macOS GPU |
 | `strata-q36` | `franken-agent-q36-{hip,cuda,sycl,cpu}` (`q36`) | Qwen3.6-35B-A3B / Ornith-1.5 (`qwen35moe` GGUF) | HIP + SYCL AOT + CPU binaries compiled & linked | Ubuntu, Windows, macOS | Live end-to-end mixed-GPU run |
-| `strata-hy4` | `franken-agent-hy4-cpu` (`hy4`) | Tencent Hy4-Flash (`.strata`) | HIP primary + CPU agent compiled & linked | Ubuntu, Windows, macOS | Live end-to-end mixed-GPU run |
+| `strata-hy4` (HIP/CUDA primary) | `franken-agent-hy4-{hip,cuda,sycl,cpu}` (`hy4`) | Tencent Hy4-Flash (`.strata`, S1.25/S1.5/S2–S6/S8) | Windows RX 7900 XTX HIP primary + B70 SYCL worker + CPU worker: 2K smoke and 128K-configured startup with 329-token inference; actual routes on both workers | Local Windows CPU, HIP and SYCL tests; new CUDA worker not compiled here | Full 128K prompt/KV-growth stress, performance/parity benchmark, CUDA worker, SYCL/Metal primary integration |
 
 ## Architecture
 
@@ -109,7 +109,7 @@ cmake --build build-hip-franken --target \
   strata franken-agent-hip franken-agent-cpu franken-profile \
   strata-q36 franken-agent-q36-hip franken-agent-q36-cpu \
   strata-inkling franken-agent-inkling-hip franken-agent-inkling-cpu \
-  strata-hy4 franken-agent-hy4-cpu \
+  strata-hy4 franken-agent-hy4-hip franken-agent-hy4-cpu \
   strata-ling32 franken-agent-ling32-hip franken-agent-ling32-cpu \
   franken_ipc_test franken_phase2_test franken_phase3_test \
   -j"$(nproc)"
@@ -235,6 +235,144 @@ python3 -m pytest -v terminal/tests/terminal/test_franken_launcher.py terminal/t
 </details>
 
 ## 3. Hardware Profiling, Dynamic Controller & Elastic KV Cascade
+
+### Hy4 mixed-vendor workers
+
+Hy4's HIP/CUDA primary can use Intel SYCL, AMD HIP, NVIDIA CUDA and CPU expert
+workers together. Each worker reads the same transformer `.strata` file. It does
+not load the Engram shard. GPU workers keep quantized expert bodies in device
+memory and execute Hy4 GPU kernels. CPU workers use the S_K CPU kernels.
+
+The worker-only project does not build the main Flash-Next engine or require
+oneMKL. Build each GPU runtime separately. Examples below use PowerShell in a
+compiler-configured terminal; on Windows, initialize the Visual Studio developer
+environment too. Intel's compiler runtime `bin` and `lib` directories must be on
+`PATH` and `LIB`.
+
+```powershell
+# Intel oneAPI DPC++ (icx on Windows, icpx on Linux).
+cmake -S franken\agent\hy4 -B build-hy4-sycl -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx `
+  -DHY4_AGENT_BACKEND=sycl
+cmake --build build-hy4-sycl
+ctest --test-dir build-hy4-sycl --output-on-failure
+
+# HIP primary and HIP/CPU workers. Use ROCm's clang and clang++ for C/C++/HIP
+# on Windows; do not mix the GNU-style HIP driver with cl.exe in one project.
+cmake -S engine\src\hy4flash\run -B build-hy4-hip -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release -DSTRATA_HY4_BACKEND=hip `
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ `
+  -DCMAKE_HIP_COMPILER=clang++ -DCMAKE_HIP_ARCHITECTURES=gfx1100 `
+  "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$env:HIP_PATH" "-DCMAKE_PREFIX_PATH=$env:HIP_PATH"
+cmake --build build-hy4-hip
+
+# The smaller worker project also runs synthetic HIP kernel/IPC tests.
+cmake -S franken\agent\hy4 -B build-hy4-hip-tests -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release -DHY4_AGENT_BACKEND=hip `
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ `
+  -DCMAKE_HIP_COMPILER=clang++ -DCMAKE_HIP_ARCHITECTURES=gfx1100 `
+  "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$env:HIP_PATH"
+cmake --build build-hy4-hip-tests
+ctest --test-dir build-hy4-hip-tests --output-on-failure
+```
+
+For CPU-only workers, omit `HY4_AGENT_BACKEND` and use the system C++ compiler.
+For CUDA workers, use `-DHY4_AGENT_BACKEND=cuda` with a CUDA compiler supporting
+C++20. The standalone primary keeps CUDA as its default backend.
+
+Start the workers before the primary, using unique matching shared-memory names:
+
+```powershell
+# Separate terminals. --device is the index within that worker's GPU runtime.
+.\build-hy4-sycl\franken-agent-hy4-sycl.exe --shm hy4_intel `
+  --model D:\models\Hy4-Flash-SQ-64.strata --device 0 --reserve-mib 1024 --wait-ms 300000
+.\build-hy4-hip\franken-agent-hy4-cpu.exe --shm hy4_cpu `
+  --model D:\models\Hy4-Flash-SQ-64.strata --slots 128 --threads 4 --wait-ms 300000
+
+.\build-hy4-hip\strata-hy4.exe --serve --model D:\models\Hy4-Flash-SQ-64.strata `
+  --engram D:\models\Hy4-Flash-Engram-Q8.strata --engram-cache-mib 512 `
+  --gpu 0 --ctx 2048 --chunk 32 --draft off --ram-experts-gb 8 `
+  --franken-agent hy4_intel --franken-agent hy4_cpu,slots=128
+```
+
+These are engine line-protocol commands, not an HTTP server. The existing
+`strata franken serve --engine hy4 --primary hip:0` launcher can start workers
+for an HTTP wrapper. Both `--serve` and offline generation use the same agent
+initialization.
+
+When serving, worker stderr is saved beside the engine log in
+`<engine-log>.agents` (or `franken.log_dir`). A worker that exits during startup
+fails the load with its exit code and log tail; a missing Windows DLL is called
+out explicitly. Workers inherit the parent environment plus the run config's
+`env`, with per-agent `env` overrides. Hy4 workers wait up to 300 seconds for the
+primary's shared memory; `franken.wait_ms` sets a different limit for slower loads.
+
+The memory caps above are examples, not measured fit recommendations. Inspect
+available RAM/VRAM before starting. The primary retains host or SSD access to
+every offloaded expert for deadline/worker-failure salvage. CPU worker memory is
+additional, not shared with the primary. Keep Engram SSD-backed with its bounded
+row cache; do not copy the full shard into RAM on a 64 GiB host.
+
+With agents enabled, prefill is split into eight-token IPC windows and bypasses
+the primary's static full-layer streaming tables to avoid duplicate evaluation.
+Decode/verify, online CPU/agent timings, dynamic promotions/demotions, primary
+deduplication and elastic-cache eviction use the common tier controller.
+Workers warm their kernels before OPEN_ACK. Only FP32 activations are negotiated;
+compact output rows are supported. Router weights are applied once by the primary.
+GPU FP16 activation math is not promised bit-identical to CPU Q8 activation math.
+No-agent execution retains the original streaming and kernel choices.
+
+Local validation on Windows used IntelLLVM 2026.1.1 and portable ROCm
+7.14.0a20260612, with an Arc Pro B70 and RX 7900 XTX. Synthetic tests exercise all
+eight S_K codes, numerical outputs, sparse/compact rows, bounds rejection,
+slot reuse and the IPC OPEN/PROMOTE/DEMOTE lifecycle. The full-model smoke below
+is separate from these fixture tests. No new CUDA or macOS GPU test is claimed.
+
+#### Windows pooled Hy4 smoke (2K and 128K configured, not a benchmark)
+
+A local Windows run on 2026-12-16 used an AMD Ryzen 9 5900XT, RX 7900 XTX 24 GB
+HIP primary, Intel Arc Pro B70 32 GB SYCL worker and a 128-slot CPU worker.
+The installed engine served `Hy4-Flash-SQ-64.strata` with its Engram-Q8 shard
+through the pooled HTTP router. Settings were `--ctx 2048 --chunk 32 --draft off
+--ram-experts-gb 8 --engram-cache-mib 512`, FP16 KV and cost model **on**.
+The native HIP primary was compiled with `-O1 -DNDEBUG`.
+
+The model replied `hello` to a short request and `4` to the arithmetic request
+after an 89-token prompt spanning multiple prefill chunks. Graceful HTTP
+`/v1/unload` produced these worker exit counters:
+
+| Worker | Resident slots | Computed rounds | Computed entries | Compact rounds | Async promotions completed | Salvaged before claim/commit |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Intel B70 SYCL | 8,870 | 738 | 30,219 | 738 | 1,346 | 0/0 |
+| CPU | 128 | 38 | 87 | 38 | 130 | 0/0 |
+
+These are real dispatched routes, not just attachment or OPEN warmup: warmup
+does not increment the computed counters. Both workers returned compact rows
+with no worker-side salvage in this run. This does not test a worker crash or
+deadline salvage, and it is not a solo-versus-pooled speed or token-parity
+comparison. Do not treat the short replies as a throughput benchmark.
+
+The same installation then passed a production-settings smoke with
+`--ctx 131072` and **no forced `--chunk`**. Metrics reported `max_context=131072`
+and the native planner selected chunk 4096. Startup logged FP16 KV with
+`init 16384 / ctx 131072`. The short request again returned `hello`; a 329-token
+arithmetic prompt returned `4`. Both workers again performed real routes:
+
+| Worker | Computed rounds | Computed entries | Compact rounds | Async promotions completed | Salvaged before claim/commit |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Intel B70 SYCL | 1,862 | 95,810 | 1,862 | 623 | 0/0 |
+| CPU | 52 | 128 | 52 | 166 | 0/0 |
+
+This validates **128K-configured startup and 329-token inference** (verified
+via the engine log and `<engine-log>.agents/franken-agent-*.log` exit counters),
+not a full 128K prompt, KV-growth stress test or benchmark.
+
+For a single 24 GB primary, `--ctx 131072` keeps the engine's elastic-KV startup
+policy: the planner initially reserves 16,384 positions and grows as needed.
+No extra setup flag is required. This assumes no `HY4_KV_NO_GROW` or forced KV
+sizing/placement override, and no native same-runtime `--gpus` peers. Franken workers
+do not make that native peer list multi-GPU. A 128K context limit is not evidence
+that a 128K prompt or its KV growth has been tested on this rig.
 
 ### Optional Hardware Profiler (`franken-profile`)
 
@@ -585,12 +723,29 @@ Measured on the same **Ryzen 9 5900XT + AMD RX 7900 XTX 24 GB (`hip:0`) + Intel 
 - **Tested:**
   - Multi-OS GitHub Actions CI (`.github/workflows/franken-ci.yml`): compiles and runs `franken_ipc_test` (6/6, incl. `test_single_file_pack_identity`), `franken_phase2_test` (7/7, incl. `test_elastic_kv_eviction_cascade`), `franken_phase3_test` (3/3), and `pytest` (`test_franken_launcher.py` + `test_franken_router.py`, 15/15) on **`ubuntu-latest`**, **`windows-latest`**, and **`macos-latest`**.
   - HIP (`gfx1100`) & SYCL (`bmg-g31` / `spir64`) builds verified for `strata` (`flash_next` & `q4_lite`), `strata-ling32`, `strata-inkling`, `strata-q36`, `strata-hy4`, `franken-profile`, and all `franken-agent-*` binaries.
+  - New Windows Hy4 validation: standalone HIP primary compiled and linked;
+    CPU/SYCL and CPU/HIP worker projects each passed five CTests, including
+    the three shared IPC/controller suites and actual B70/XTX numerical/IPC
+    fixture tests. The launcher test file passed 13 tests. This primary build
+    used `-O1 -DNDEBUG` for compile validation, not throughput measurement.
+  - Live Windows Hy4 pooled HTTP smoke on RX 7900 XTX + Arc Pro B70 + CPU:
+    initial 2K smoke with 31-/89-token prompts, then 128K-configured startup
+    with automatic chunk selection and 31-/329-token inference. Both runs had
+    correct short replies, real computed routes on both workers, compact rows,
+    asynchronous promotions and graceful unload. See the Hy4 smoke section;
+    no full 128K prompt or stress test is claimed.
   - Live HTTP API smoke test via `strata franken serve` (`UD-IQ4_XS`, 32k context) and live concurrent dual-card `strata franken serve-multi` (`Inkling-2-Mini-SQv2-20.strata` on 7900 XTX + B70 simultaneously).
   - Live mixed-GPU inference on RX 7900 XTX + Arc Pro B70 for `Qwen3.8-Flash-Next UD-IQ4_XS`, `Coder IQ1_M`, and `Qwen4-35B-A3B Ultra.strata`, plus mid-generation `SIGKILL` drill and boxed Linux bundle (`binary_deps.py` + `env -i`).
 - **Not tested:**
   - NVIDIA CUDA GPU hardware (`franken-agent-cuda` compiles in CI `CUDA 12.9` / `CUDA 13.0` jobs; this rig has no NVIDIA GPU).
-  - Windows and macOS live GPU inference (C++ IPC, Phase 2/3 tests, and Python launcher/router tests pass on `windows-latest` and `macos-latest` in CI, but live multi-GPU hardware runs were only performed on Linux).
-  - End-to-end live mixed-GPU runs on `strata-q36`, `strata-hy4`, full 104B `Ling-3.2-Air`, and canonical `s2` packs.
+  - macOS full-model mixed-GPU expert pooling, and Windows mixed-GPU pooling
+    for families other than the Hy4 smoke above. The throughput benchmark
+    figures above are Linux measurements; no Windows pooling speedup is claimed.
+  - Hy4 full 128K-prompt/KV-growth stress tests or performance/parity benchmarks.
+  - The new Hy4 CUDA worker, and Franken integration in the Hy4 SYCL/Metal
+    primary. Intel can be a worker for the HIP/CUDA primary, not the primary
+    of this new Hy4 path.
+  - End-to-end live mixed-GPU runs on `strata-q36`, full 104B `Ling-3.2-Air`, and canonical `s2` packs.
 
 ## Files & Design
 

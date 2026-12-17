@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "hy4_graph.hip.h"
+#include "hy4_franken.hip.h"
 #include "hy4_spec.hip.h"
 #include "hy4_convcache.h"
 
@@ -61,6 +62,9 @@ struct ServeOpts {
     double vram_experts_gb = -1.0;
     double ram_experts_gb = -1.0;
     std::string layer_split;
+#ifdef STRATA_HAVE_FRANKEN
+    franken::primary::EngineAdapterConfig franken_cfg;
+#endif
 #ifdef STRATA_HY4_DISTRIBUTED
     RemoteExperts* remote_experts = nullptr;
 #endif
@@ -304,6 +308,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
     }
     fprintf(stderr, "[load] total %.1f s\n", now_s() - t_load0);
     const int max_ctx = o.max_ctx;
+#ifdef STRATA_HAVE_FRANKEN
+    franken::primary::EngineAdapter franken_adapter;
+#endif
     Runner r(g, max_ctx, std::max(serve_chunk, 1));
     r.index_topk = o.index_topk;
     r.index_on = o.no_index ? 0 : 1;
@@ -316,6 +323,12 @@ inline int hy4_serve_main(const ServeOpts& o) {
         proto("ERR init: %s", err.c_str());
         return 1;
     }
+#ifdef STRATA_HAVE_FRANKEN
+    if (!open_franken_agents(r, o.model, o.franken_cfg, franken_adapter, err)) {
+        proto("ERR franken init: %s", err.c_str());
+        return 1;
+    }
+#endif
     DFly2 df(r);
     bool use_spec = false;
     if (o.draft != "off") {

@@ -709,14 +709,15 @@ def build_agent_command(
         base_exe = f"franken-agent-{spec.vendor}"
     exe_name = _exe_name(base_exe, platform_override)
     binary = spec.binary
-    env = dict(spec.env) if spec.env else {}
+    env = dict(os.environ)
     if binary is None:
         binary, resolved_env = resolve_binary(
             base_exe, bundle_dir=bundle_dir, repo_root=repo_root,
             engine=engine, platform_override=platform_override,
         )
-        if not env:
-            env = resolved_env
+        env.update(resolved_env)
+    if spec.env:
+        env.update(spec.env)
 
     # Native SYCL binary works directly when bundled with its SYCL runtime libs
     # (libsycl.so* / sycl*.dll in same folder), otherwise fall back to Docker on Linux only.
@@ -741,7 +742,7 @@ def build_agent_command(
             agent_args.extend(["--native", native_gguf])
     if spec.slots > 0:
         agent_args.extend(["--slots", str(spec.slots)])
-    if spec.vendor in ("hip", "cuda"):
+    if spec.vendor in ("hip", "cuda") or (engine == "hy4" and spec.vendor == "sycl"):
         agent_args.extend(["--device", str(spec.device_index)])
 
     if use_docker:
@@ -761,7 +762,7 @@ def build_agent_command(
                 mounts.append((str(binary.parent), "/agent_bin", True))
                 container_bin = f"/agent_bin/{binary.name}"
         else:
-            default_dir = "build-ling32-sycl" if engine == "ling32" else (
+            default_dir = "build-hy4-sycl" if engine == "hy4" else "build-ling32-sycl" if engine == "ling32" else (
                 "build-sycl-q4lite" if engine == "q4-lite" else "build-sycl-franken"
             )
             container_bin = f"/src/{default_dir}/{exe_name}"
@@ -885,8 +886,38 @@ class AgentSupervisor:
                 popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             else:
                 popen_kw["start_new_session"] = True
-            proc = subprocess.Popen(cmd, **popen_kw)
+            try:
+                proc = subprocess.Popen(cmd, **popen_kw)
+            except OSError:
+                if log_fh is not None:
+                    log_fh.close()
+                self.stop(grace_s=0.0)
+                raise
             self._procs.append((spec, proc, cname if is_docker else None, log_fh))
+
+    def startup_error(self) -> str | None:
+        """Report workers that exited before the primary became ready, including loader failures."""
+        for spec, proc, _, fh in self._procs:
+            code = proc.poll()
+            if code is None:
+                continue
+            message = f"Franken {spec.vendor} worker {spec.shm_name} exited before engine READY: exit code {code}"
+            if _is_windows(self.platform_override):
+                message += f" (0x{code & 0xffffffff:08x})"
+                if code & 0xffffffff == 0xc0000135:
+                    message += "; a required DLL was not found: check the worker PATH/runtime directories"
+            if fh is not None:
+                message += f"; worker log: {fh.name}"
+                try:
+                    with open(fh.name, "rb") as source:
+                        source.seek(0, os.SEEK_END)
+                        source.seek(max(0, source.tell() - 8192))
+                        tail = source.read().decode("utf-8", errors="replace")
+                    message += "\n" + "\n".join(tail.splitlines()[-12:])
+                except OSError:
+                    pass
+            return message
+        return None
 
     def stop(self, grace_s: float = 3.0) -> None:
         is_win = _is_windows(self.platform_override)

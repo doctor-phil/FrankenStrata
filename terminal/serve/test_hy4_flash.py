@@ -16,11 +16,52 @@ except ImportError:  # the minimal serving runtime check runs unittest with the 
 
 from serve import frontend, hytk
 from serve.hy4_flash_pictures import Hy4FlashPictures
-from serve.server import ByteTokenizer, MockEngine, Service, arch_from_tokenizer, engine_args
+from serve.server import ByteTokenizer, EngineDied, MockEngine, Service, StrataEngine, arch_from_tokenizer, engine_args
 from tools.strata_tokenizer import Tokenizer
 
 FIXTURE = Path(__file__).parent / "fixtures" / "hy4_flash" / "chat_template.jinja"
 TK = ":6124c78e"
+
+
+@pytest.mark.parametrize("exe,hint,args,original,expected_engine,expected_pack", [
+    ("strata-hy4.exe", {}, ["--model", "prepared.strata"], "original.strata", "hy4", "original.strata"),
+    ("custom-engine.exe", {"arch": "hy4flash"}, ["--model", "prepared.strata"], "original.strata", "hy4", "original.strata"),
+    ("custom-engine.exe", {}, ["--model", "prepared.strata"], r"D:\models\Hy4-Flash-SQ-64.strata", "hy4", r"D:\models\Hy4-Flash-SQ-64.strata"),
+    ("strata-hy4.exe", {}, ["--model", "transformer.strata"], None, "hy4", "transformer.strata"),
+    ("strata.exe", {}, ["--pack", "existing-pack"], "model.gguf", "flash-next", "existing-pack"),
+])
+def test_franken_supervision_selects_original_hy4_model(exe, hint, args, original, expected_engine, expected_pack):
+    cfg = {**hint, "env": {"WORKER_RUNTIME": "configured"}, "franken": {"enabled": True, "native": original, "agents": [
+        {"vendor": "sycl", "device": 0, "shm": "hy4_intel"},
+        {"vendor": "cpu", "slots": 128, "shm": "hy4_cpu"},
+    ]}}
+    with mock.patch("franken.launcher.franken_launch.AgentSupervisor") as supervisor, \
+            mock.patch("serve.server.popen", side_effect=OSError("test ends before engine spawn")) as spawn:
+        with pytest.raises(OSError, match="test ends before engine spawn"):
+            StrataEngine(exe, args, cfg=cfg)
+    kwargs = supervisor.call_args.kwargs
+    assert kwargs["engine"] == expected_engine
+    assert kwargs["pack_dir"] == expected_pack
+    assert kwargs["native_gguf"] == original
+    assert kwargs["wait_ms"] == (300000 if expected_engine == "hy4" else 180000)
+    assert supervisor.call_args.args[0][0].env["WORKER_RUNTIME"] == "configured"
+    supervisor.return_value.start.assert_called_once()
+    supervisor.return_value.stop.assert_called_once()
+    command = spawn.call_args.args[1]
+    assert "hy4_intel" in command
+    assert "hy4_cpu,slots=128" in command
+
+
+def test_franken_worker_failure_aborts_engine_start_and_cleans_up():
+    cfg = {"franken": {"native": "Hy4-Flash.strata", "agents": [{"vendor": "sycl"}]}}
+    with mock.patch("franken.launcher.franken_launch.AgentSupervisor") as supervisor, \
+            mock.patch("serve.server.popen") as spawn, mock.patch("serve.server.oomd_pacer.start"), \
+            mock.patch.object(StrataEngine, "close") as close:
+        spawn.return_value.stdout = io.StringIO("")
+        supervisor.return_value.startup_error.return_value = "SYCL worker: required DLL was not found"
+        with pytest.raises(EngineDied, match="required DLL was not found"):
+            StrataEngine("strata-hy4.exe", [], cfg=cfg)
+    close.assert_called_once()
 
 
 def translate(text: str, suffix: str = TK, chunk: int | None = None) -> str:
