@@ -498,7 +498,7 @@ def compute_pool_budgets(
     conv_mib = int(min(4096, max(512, round((per_pool * 0.12) * 1024 / 256) * 256)))
 
     # Engine-specific host expert budgets inside each pool's RAM share.
-    hy4_ram = max(2, min(int(per_pool * 0.45), int(total_limit_gib * 0.35)))
+    hy4_ram = max(2, min(int(per_pool * 0.65), int(total_limit_gib * 0.52)))
     ling32_ram = max(4, int(per_pool * 0.65))
     flash_res = max(4, int(per_pool * 0.70))
 

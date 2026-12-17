@@ -1,6 +1,7 @@
 #include "hy4_device.hpp"
 #include "skgemm.hip.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace franken::hy4_agent {
@@ -73,6 +74,7 @@ public:
     }
     ~GpuDevice() override {
         hipSetDevice(device_);
+        release_scratch();
         hipStreamDestroy(stream_);
     }
     size_t capacity_bytes() const override { return capacity_; }
@@ -95,31 +97,55 @@ public:
     void compute(const std::vector<Job>& jobs, const float* x, int tokens, float* rows) override {
         if (jobs.empty()) return;
         check(hipSetDevice(device_));
-        Job* dj = nullptr;
-        float *dx = nullptr, *dy = nullptr;
-        __half *z = nullptr, *h = nullptr;
-        auto release = [&] { hipFree(dj); hipFree(dx); hipFree(dy); hipFree(z); hipFree(h); };
-        try {
-            check(hipMalloc(reinterpret_cast<void**>(&dj), jobs.size() * sizeof(Job)));
-            check(hipMalloc(reinterpret_cast<void**>(&dx), size_t(tokens) * kDim * sizeof(float)));
-            check(hipMalloc(reinterpret_cast<void**>(&dy), jobs.size() * kDim * sizeof(float)));
-            check(hipMalloc(reinterpret_cast<void**>(&z), size_t(tokens) * kDim * sizeof(__half)));
-            check(hipMalloc(reinterpret_cast<void**>(&h), jobs.size() * kDim * sizeof(__half)));
-            check(hipMemcpyAsync(dj, jobs.data(), jobs.size() * sizeof(Job), hipMemcpyHostToDevice, stream_));
-            check(hipMemcpyAsync(dx, x, size_t(tokens) * kDim * sizeof(float), hipMemcpyHostToDevice, stream_));
-            hipLaunchKernelGGL(convert, dim3((size_t(tokens) * kDim + 255) / 256), dim3(256), 0, stream_, dx, z, size_t(tokens) * kDim);
-            hipLaunchKernelGGL(gate_up, dim3(kDim / 8, jobs.size()), dim3(256), 0, stream_, dj, z, h);
-            hipLaunchKernelGGL(down, dim3(kDim / 8, jobs.size()), dim3(256), 0, stream_, dj, h, dy);
-            check(hipGetLastError());
-            check(hipMemcpyAsync(rows, dy, jobs.size() * kDim * sizeof(float), hipMemcpyDeviceToHost, stream_));
-            check(hipStreamSynchronize(stream_));
-        } catch (...) { hipStreamSynchronize(stream_); release(); throw; }
-        release();
+        ensure_scratch(size_t(tokens), jobs.size());
+        check(hipMemcpyAsync(dj_, jobs.data(), jobs.size() * sizeof(Job), hipMemcpyHostToDevice, stream_));
+        check(hipMemcpyAsync(dx_, x, size_t(tokens) * kDim * sizeof(float), hipMemcpyHostToDevice, stream_));
+        hipLaunchKernelGGL(convert, dim3((size_t(tokens) * kDim + 255) / 256), dim3(256), 0, stream_, dx_, dz_, size_t(tokens) * kDim);
+        hipLaunchKernelGGL(gate_up, dim3(kDim / 8, jobs.size()), dim3(256), 0, stream_, dj_, dz_, dh_);
+        hipLaunchKernelGGL(down, dim3(kDim / 8, jobs.size()), dim3(256), 0, stream_, dj_, dh_, dy_);
+        check(hipGetLastError());
+        check(hipMemcpyAsync(rows, dy_, jobs.size() * kDim * sizeof(float), hipMemcpyDeviceToHost, stream_));
+        check(hipStreamSynchronize(stream_));
     }
 private:
+    void release_scratch() {
+        if (dj_) hipFree(dj_);
+        if (dx_) hipFree(dx_);
+        if (dy_) hipFree(dy_);
+        if (dz_) hipFree(dz_);
+        if (dh_) hipFree(dh_);
+        dj_ = nullptr; dx_ = nullptr; dy_ = nullptr; dz_ = nullptr; dh_ = nullptr;
+        cap_tok_ = cap_jobs_ = 0;
+    }
+    void ensure_scratch(size_t tokens, size_t n_jobs) {
+        if (tokens > cap_tok_) {
+            if (dx_) hipFree(dx_);
+            if (dz_) hipFree(dz_);
+            dx_ = nullptr; dz_ = nullptr; cap_tok_ = 0;
+            const size_t nt = std::max<size_t>(tokens, 8);
+            check(hipMalloc(reinterpret_cast<void**>(&dx_), nt * kDim * sizeof(float)));
+            check(hipMalloc(reinterpret_cast<void**>(&dz_), nt * kDim * sizeof(__half)));
+            cap_tok_ = nt;
+        }
+        if (n_jobs > cap_jobs_) {
+            if (dj_) hipFree(dj_);
+            if (dy_) hipFree(dy_);
+            if (dh_) hipFree(dh_);
+            dj_ = nullptr; dy_ = nullptr; dh_ = nullptr; cap_jobs_ = 0;
+            const size_t nj = std::max<size_t>(n_jobs, 128);
+            check(hipMalloc(reinterpret_cast<void**>(&dj_), nj * sizeof(Job)));
+            check(hipMalloc(reinterpret_cast<void**>(&dy_), nj * kDim * sizeof(float)));
+            check(hipMalloc(reinterpret_cast<void**>(&dh_), nj * kDim * sizeof(__half)));
+            cap_jobs_ = nj;
+        }
+    }
     int device_;
     size_t capacity_ = 0;
     hipStream_t stream_ = nullptr;
+    size_t cap_tok_ = 0, cap_jobs_ = 0;
+    Job* dj_ = nullptr;
+    float *dx_ = nullptr, *dy_ = nullptr;
+    __half *dz_ = nullptr, *dh_ = nullptr;
 };
 }
 

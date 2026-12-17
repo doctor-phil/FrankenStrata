@@ -2238,7 +2238,7 @@ public:
     }
 
     void run_franken_miss_layer(int ml, int T, const float* z, const int32_t* ids, const float* weights) {
-        franken_sync_tiers();
+        franken_adapter->poll_acks();
         std::memset(h_zcpu, 0, size_t(T) * 1536 * sizeof(float));
         // The wire protocol accepts eight tokens. Split prefill as well as verify
         // windows; CPU retains every host/cold expert for a real salvage floor.
@@ -2255,7 +2255,8 @@ public:
                 if (e < 0 || e >= 512) throw std::runtime_error("Hy4 Franken: expert ID out of bounds");
                 const size_t gi = size_t(ml) * 512 + e;
                 franken_usage[gi] += 1.0f;
-                if (franken_primary[gi] < 0) franken_kind[size_t(i)] = -1;
+                const bool on_primary = g.experts[gi].tier < 2 || (gi < vram_flag.size() && vram_flag[gi]);
+                if (!on_primary) franken_kind[size_t(i)] = -1;
             }
             const int launched = franken_adapter->dispatch_layer(ml,x,idx,nt,16,franken_kind.data(),false);
             uint8_t seen[512]{};
@@ -2275,16 +2276,16 @@ public:
                 franken_rows.resize(size_t(P) * 1536);
                 franken_salvaged.clear();
                 franken_adapter->finish_and_salvage(franken_rows.data(),franken_salvaged);
-                std::vector<uint8_t> salvage(size_t(P),0);
-                for (int i : franken_salvaged) salvage[size_t(i)] = 1;
+                franken_salvage_mask.assign(size_t(P), 0);
+                for (int i : franken_salvaged) franken_salvage_mask[size_t(i)] = 1;
                 for (int i = 0; i < P; ++i) {
-                    if (franken_kind[size_t(i)] != 3 || salvage[size_t(i)]) continue;
+                    if (franken_kind[size_t(i)] != 3 || franken_salvage_mask[size_t(i)]) continue;
                     const float* row = franken_rows.data() + size_t(i) * 1536;
                     float* dst = out + size_t(i / 16) * 1536;
                     for (int d = 0; d < 1536; ++d) dst[d] += w[i] * row[d];
                 }
                 if (!franken_salvaged.empty()) {
-                    cpu.submit(ml,nt,x,idx,w,salvage.data(),out,true);
+                    cpu.submit(ml,nt,x,idx,w,franken_salvage_mask.data(),out,true);
                     cpu.wait();
                     if (cpu.stats().cold_errors) throw std::runtime_error("Hy4 Franken: CPU salvage read failed");
                 }
@@ -3655,6 +3656,7 @@ public:
     std::vector<int32_t> franken_kind;
     std::vector<float> franken_rows;
     std::vector<int32_t> franken_salvaged;
+    std::vector<uint8_t> franken_salvage_mask;
     std::vector<float> franken_usage;
     std::vector<int32_t> franken_primary;
 #endif

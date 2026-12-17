@@ -377,7 +377,7 @@ def compile_pools_to_router_config(
                 "--model", str(model_path),
                 "--gpu", str(p_index),
                 "--ctx", str(ctx),
-                "--draft", "off",
+                "--draft", "dfly2",
                 "--ram-experts-gb", str(budget.hy4_ram_experts_gb),
             ]
             if engram:
@@ -385,7 +385,7 @@ def compile_pools_to_router_config(
             tokenizer_path = str(tok_dir)
             extra_cfg = {
                 "arch": model.arch,
-                "drafting": "off",
+                "drafting": "auto",
                 "log": log_file,
                 "engine_ready_s": 1200,
                 "lib_dirs": lib_dirs,

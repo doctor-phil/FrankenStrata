@@ -319,15 +319,18 @@ inline int hy4_serve_main(const ServeOpts& o) {
     r.remote_experts = o.remote_experts;
 #endif
     std::string err;
+#ifdef STRATA_HAVE_FRANKEN
+    if (!open_franken_agents(g, o.model, o.franken_cfg, franken_adapter, err)) {
+        proto("ERR franken init: %s", err.c_str());
+        return 1;
+    }
+#endif
     if (!r.init(o.no_engram ? std::string() : o.engram, err)) {
         proto("ERR init: %s", err.c_str());
         return 1;
     }
 #ifdef STRATA_HAVE_FRANKEN
-    if (!open_franken_agents(r, o.model, o.franken_cfg, franken_adapter, err)) {
-        proto("ERR franken init: %s", err.c_str());
-        return 1;
-    }
+    attach_franken_agents(r, franken_adapter);
 #endif
     DFly2 df(r);
     bool use_spec = false;

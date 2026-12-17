@@ -752,15 +752,18 @@ int main(int argc, char** argv) {
     r.det_mix = det_flag || draft == "dfly2";
     const bool spec_mode = draft == "dfly2" && gen > 0 && !alloc_only;
     std::string err;
+#ifdef STRATA_HAVE_FRANKEN
+    if (!open_franken_agents(g, model, franken_cfg, franken_adapter, err)) {
+        fprintf(stderr, "strata-hy4: franken init: %s\n", err.c_str());
+        return 1;
+    }
+#endif
     if (!r.init(no_engram ? std::string() : engram, err)) {
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
 #ifdef STRATA_HAVE_FRANKEN
-    if (!open_franken_agents(r, model, franken_cfg, franken_adapter, err)) {
-        fprintf(stderr, "strata-hy4: franken init: %s\n", err.c_str());
-        return 1;
-    }
+    attach_franken_agents(r, franken_adapter);
 #endif
     if (!dump_dfly_batch.empty()) {
         return run_dump_dfly_batch(r, dump_dfly_batch, dump_dfly_out.empty() ? out_dir : dump_dfly_out, dump_dfly_gen, dump_dfly_temp, cli_samp.seed);
