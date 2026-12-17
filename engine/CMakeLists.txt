@@ -1181,19 +1181,12 @@ if(STRATA_BUILD_HY4)
   if(TARGET franken_ipc)
     target_link_libraries(strata-hy4 PRIVATE franken_ipc)
     target_compile_definitions(strata-hy4 PRIVATE STRATA_HAVE_FRANKEN=1)
-    add_executable(franken-agent-hy4-cpu
-      ${FRANKEN_ROOT}/franken/agent/franken_agent_hy4.cpp
-      ${FRANKEN_ROOT}/franken/agent/agent_loop.cpp
-      src/hy4flash/run/hy4_cpu_experts.cpp
-      src/hy4flash/run/hy4_cpu_k512.cpp
-      ${_strata_hy4_reader})
-    target_include_directories(franken-agent-hy4-cpu PRIVATE include src/hy4flash/run)
-    target_link_libraries(franken-agent-hy4-cpu PRIVATE franken_ipc strata_quant Threads::Threads)
-    if(STRATA_HY4_ZSTD_INCLUDE_DIR AND STRATA_HY4_ZSTD_LIBRARY)
-      target_include_directories(franken-agent-hy4-cpu PRIVATE "${STRATA_HY4_ZSTD_INCLUDE_DIR}")
-      target_link_libraries(franken-agent-hy4-cpu PRIVATE "${STRATA_HY4_ZSTD_LIBRARY}")
-    elseif(_strata_hy4_zstd_bundled)
-      target_link_libraries(franken-agent-hy4-cpu PRIVATE strata_zstd_dec)
+    include(cmake/franken_hy4.cmake)
+    franken_add_hy4_agent(cpu)
+    if(STRATA_ENABLE_CUDA)
+      franken_add_hy4_agent(cuda)
+    else()
+      franken_add_hy4_agent(hip)
     endif()
   endif()
 endif()

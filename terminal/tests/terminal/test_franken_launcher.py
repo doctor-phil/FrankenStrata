@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -148,6 +149,59 @@ def test_command_assembly_native_and_docker(tmp_path: Path) -> None:
         "--franken-deadline-ms", "25",
     ]
 
+
+def test_hy4_windows_sycl_worker_selection(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("FRANKEN_PARENT_RUNTIME", "inherited")
+    agent = tmp_path / "franken-agent-hy4-sycl.exe"
+    agent.write_bytes(b"fixture")
+    spec = AgentLaunchSpec(
+        vendor="sycl", device_index=1, shm_name="hy4_sycl1", slots=100, binary=agent,
+        env={"FRANKEN_WORKER_OVERRIDE": "explicit"},
+    )
+    command, env, docker = build_agent_command(
+        spec, pack_dir=r"D:\models\Hy4-Flash-SQ-64.strata",
+        engine="hy4", platform_override="win32",
+    )
+    assert docker is False
+    assert command[0] == str(agent)
+    assert command[command.index("--device") + 1] == "1"
+    assert command[command.index("--model") + 1] == r"D:\models\Hy4-Flash-SQ-64.strata"
+    assert command[command.index("--slots") + 1] == "100"
+    assert env["FRANKEN_PARENT_RUNTIME"] == "inherited"
+    assert env["FRANKEN_WORKER_OVERRIDE"] == "explicit"
+    assert env["PATH"] == os.environ["PATH"]
+
+
+@pytest.mark.parametrize("code", [7, 0xc0000135])
+def test_supervisor_reports_worker_exit_and_stderr(tmp_path: Path, code: int) -> None:
+    spec = AgentLaunchSpec(vendor="sycl", device_index=0, shm_name="failed_worker")
+    supervisor = AgentSupervisor([spec], pack_dir="model.strata", platform_override="win32")
+    with (tmp_path / "worker.log").open("w", encoding="utf-8") as log:
+        log.write("native worker startup diagnostic\n")
+        log.flush()
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        supervisor._procs = [(spec, proc, None, log)]
+        assert supervisor.startup_error() is None
+        proc.poll.return_value = code
+        error = supervisor.startup_error()
+        assert "failed_worker" in error
+        assert f"exit code {code}" in error
+        assert "native worker startup diagnostic" in error
+        assert str(tmp_path / "worker.log") in error
+        if code == 0xc0000135:
+            assert "required DLL was not found" in error
+
+
+def test_supervisor_cleans_up_if_worker_cannot_spawn(tmp_path: Path) -> None:
+    spec = AgentLaunchSpec(vendor="cpu", device_index=0, shm_name="missing_worker", binary=tmp_path / "missing")
+    supervisor = AgentSupervisor([spec], pack_dir="model.strata", log_dir=tmp_path)
+    with mock.patch("franken.launcher.franken_launch.subprocess.Popen", side_effect=FileNotFoundError("worker missing")), \
+            mock.patch.object(supervisor, "stop") as stop:
+        with pytest.raises(FileNotFoundError, match="worker missing"):
+            supervisor.start()
+    stop.assert_called_once_with(grace_s=0.0)
+    (tmp_path / "franken-agent-cpu-0.log").unlink()
 
 def test_agent_supervisor_teardown_and_shm_cleanup(tmp_path: Path) -> None:
     fake_shm_dir = tmp_path / "shm"

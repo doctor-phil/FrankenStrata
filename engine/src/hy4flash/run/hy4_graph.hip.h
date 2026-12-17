@@ -405,7 +405,14 @@ public:
     int vc_scan_cursor = 0;
     int32_t prev_cpu_miss[41][64] = {};
     int prev_cpu_miss_n[41] = {};
-    bool pf_active(int T) const { return pf_stream && T >= pf_min_T; }
+    bool pf_active(int T) const {
+#ifdef STRATA_HAVE_FRANKEN
+        // Agent ownership is dynamic. Static full-layer streaming tables would
+        // evaluate those same experts again during prefill.
+        if (franken_adapter && franken_adapter->active()) return false;
+#endif
+        return pf_stream && T >= pf_min_T;
+    }
     bool pf_use_gather(int T) const { return pf_stream && T >= pf_min_T && T < pf_gather_max_T && h_bounce[0] != nullptr; }
 
     void pf_pack_kick(int k) {
@@ -1053,6 +1060,9 @@ public:
         if (freed_slabs > 0) {
             HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
             ++vcache_ver;
+#ifdef STRATA_HAVE_FRANKEN
+            franken_sync_tiers(false, true);
+#endif
             fprintf(stderr, "[vcache] released %d slab(s) (%.2f GB) -> %d adaptive slots (%.2f GB) remain\n",
                     freed_slabs, freed_bytes / 1e9, vcache_nslots, (vcache_nslots * (double)vcache_slot_bytes) / 1e9);
         }
@@ -2202,10 +2212,101 @@ public:
     // Simultaneous PCIe H2D GPU miss-sharing + CPU pool + next-layer L3 prefetch for decode/verify (T <= 8).
     // Splits missed tier-2 experts between GPU (highest token-multiplicity experts streamed over st2 into d_scratch[b]
     // and executed with moe_experts(..., accum=1)) and CPU pool concurrently, then kicks L3 prefetch for layer ml+1.
+#ifdef STRATA_HAVE_FRANKEN
+    void franken_sync_tiers(bool adapt = false, bool kv_evict = false) {
+        if (!franken_adapter || !franken_adapter->active()) return;
+        franken_adapter->poll_acks();
+        const size_t total = g.experts.size();
+        if (franken_usage.size() != total) franken_usage.assign(total, 0.0f);
+        std::vector<int32_t> current(total, -1);
+        std::vector<std::pair<int32_t,int32_t>> adopted, evicted;
+        for (size_t i = 0; i < total; ++i) {
+            const bool resident = g.experts[i].tier < 2 || (i < vram_flag.size() && vram_flag[i]);
+            if (resident) current[i] = 0;
+            if (franken_primary.size() == total && resident != (franken_primary[i] >= 0)) {
+                (resident ? adopted : evicted).emplace_back(int(i / 512), int(i % 512));
+            }
+        }
+        if (kv_evict && !evicted.empty()) {
+            franken_adapter->on_kv_evict(evicted, franken_usage, current);
+            evicted.clear();
+        }
+        if (adapt || !adopted.empty() || !evicted.empty())
+            franken_adapter->on_adapt_round(franken_usage, current, adopted, evicted);
+        franken_primary = std::move(current);
+        if (adapt) for (float& heat : franken_usage) heat *= 0.95f;
+    }
+
+    void run_franken_miss_layer(int ml, int T, const float* z, const int32_t* ids, const float* weights) {
+        franken_sync_tiers();
+        std::memset(h_zcpu, 0, size_t(T) * 1536 * sizeof(float));
+        // The wire protocol accepts eight tokens. Split prefill as well as verify
+        // windows; CPU retains every host/cold expert for a real salvage floor.
+        for (int first = 0; first < T; first += int(franken::wire::kDefaultMaxTokens)) {
+            const int nt = std::min(int(franken::wire::kDefaultMaxTokens), T - first);
+            const int P = nt * 16;
+            const auto* idx = ids + size_t(first) * 16;
+            const auto* w = weights + size_t(first) * 16;
+            const auto* x = z + size_t(first) * 1536;
+            auto* out = h_zcpu + size_t(first) * 1536;
+            franken_kind.assign(size_t(P), 0);
+            for (int i = 0; i < P; ++i) {
+                const int e = idx[i];
+                if (e < 0 || e >= 512) throw std::runtime_error("Hy4 Franken: expert ID out of bounds");
+                const size_t gi = size_t(ml) * 512 + e;
+                franken_usage[gi] += 1.0f;
+                if (franken_primary[gi] < 0) franken_kind[size_t(i)] = -1;
+            }
+            const int launched = franken_adapter->dispatch_layer(ml,x,idx,nt,16,franken_kind.data(),false);
+            uint8_t seen[512]{};
+            int distinct = 0;
+            for (int i = 0; i < P; ++i) {
+                h_use[size_t(i)] = franken_kind[size_t(i)] == -1;
+                if (h_use[size_t(i)] && !seen[idx[i]]) { seen[idx[i]] = 1; ++distinct; }
+            }
+            if (distinct) {
+                const double started = now_s();
+                cpu.submit(ml,nt,x,idx,w,h_use.data(),out);
+                cpu.wait();
+                if (cpu.stats().cold_errors) throw std::runtime_error("Hy4 Franken: CPU cold expert read failed");
+                franken_adapter->controller().observe_cpu(distinct,(now_s() - started) * 1000.0);
+            }
+            if (launched) {
+                franken_rows.resize(size_t(P) * 1536);
+                franken_salvaged.clear();
+                franken_adapter->finish_and_salvage(franken_rows.data(),franken_salvaged);
+                std::vector<uint8_t> salvage(size_t(P),0);
+                for (int i : franken_salvaged) salvage[size_t(i)] = 1;
+                for (int i = 0; i < P; ++i) {
+                    if (franken_kind[size_t(i)] != 3 || salvage[size_t(i)]) continue;
+                    const float* row = franken_rows.data() + size_t(i) * 1536;
+                    float* dst = out + size_t(i / 16) * 1536;
+                    for (int d = 0; d < 1536; ++d) dst[d] += w[i] * row[d];
+                }
+                if (!franken_salvaged.empty()) {
+                    cpu.submit(ml,nt,x,idx,w,salvage.data(),out,true);
+                    cpu.wait();
+                    if (cpu.stats().cold_errors) throw std::runtime_error("Hy4 Franken: CPU salvage read failed");
+                }
+            }
+        }
+        if (vcache_nslots > 0) vcache_note_decode(ml,T,ids,nullptr,nullptr,weights);
+        if (ml + 1 == int(g.experts.size() / 512)) franken_sync_tiers(true);
+        HCK(hipMemcpyAsync(d_zcpu,h_zcpu,size_t(T) * 1536 * sizeof(float),hipMemcpyHostToDevice,st));
+        d_zcpu_dirty = true;
+    }
+#endif
+
     void run_hybrid_miss_layer(int ml, int T, const float* hz_in = nullptr, const int32_t* hidx_in = nullptr, const float* hw_in = nullptr) {
         const float* hz_p = hz_in ? hz_in : h_z;
         const int32_t* hidx_p = hidx_in ? hidx_in : h_idx;
         const float* hw_p = hw_in ? hw_in : h_w;
+#ifdef STRATA_HAVE_FRANKEN
+        if (franken_adapter && franken_adapter->active()) {
+            run_franken_miss_layer(ml,T,hz_p,hidx_p,hw_p);
+            return;
+        }
+#endif
         const size_t nz = (size_t)T * 1536;
         const bool do_tail = (tail_skip > 0 && T <= 16);
         int ecnt[512] = {};
@@ -3485,6 +3586,9 @@ public:
             vcache_decay_step(T);
             vcache_poll_commit();
         }
+#ifdef STRATA_HAVE_FRANKEN
+        franken_sync_tiers();
+#endif
         const bool is_tree = tree != nullptr && tree->M > 0;
 #if HY4_HAS_GRAPHS
         bool cg_remote_hyb = false;
@@ -3540,6 +3644,9 @@ public:
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (il == 0 ? p_mlp0 : p_moe) += tb - ta; }
         }
         if (T >= 16 && vcache_nslots > 0 && !vcache_frozen) vcache_rebalance_prefill();
+#ifdef STRATA_HAVE_FRANKEN
+        franken_sync_tiers();
+#endif
         return true;
     }
     bool prof = false;
@@ -3548,6 +3655,8 @@ public:
     std::vector<int32_t> franken_kind;
     std::vector<float> franken_rows;
     std::vector<int32_t> franken_salvaged;
+    std::vector<float> franken_usage;
+    std::vector<int32_t> franken_primary;
 #endif
     double p_eng = 0, p_attn_swa = 0, p_attn_sp = 0, p_mlp0 = 0, p_moe = 0;
     void prof_report(const char* what) {

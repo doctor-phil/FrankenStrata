@@ -1,33 +1,30 @@
-// franken_agent_hy4.cpp — Multi-vendor FrankenStrata expert agent for Tencent Hy4-Flash (.strata).
-//
-// Compiles into franken-agent-hy4-cpu (and franken-agent-hy4-{hip,cuda,sycl}).
-// Loads Section 4 routed expert slabs from Hy4-Flash-SQ-*.strata via hy4::CpuExperts,
-// verifies PackFormat::SingleFile, and serves kind == 3 entries over cross-OS shared memory.
-
+// Hy4 routed experts: one runtime per process, shared IPC and residency protocol.
 #include "franken/agent/agent_loop.hpp"
-#include "hy4_cpu_experts.h"
+#include "hy4_device.hpp"
+#include "strata/quant/sk_codecs.hpp"
 
 #include <algorithm>
-#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <memory>
+#include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace {
-
 namespace fw = franken::wire;
 namespace fi = franken::ipc;
 namespace fa = franken::agent;
+namespace ha = franken::hy4_agent;
+namespace sk = strata::quant::sk;
 
 class Hy4AgentBackend final : public fa::AgentBackend {
 public:
-    Hy4AgentBackend(std::string model_path, uint32_t max_slots, int threads)
-        : model_path_(std::move(model_path)), max_slots_(max_slots), threads_(threads) {}
+    Hy4AgentBackend(std::string path, uint32_t slots, int threads, int device = 0,
+                    size_t reserve = size_t(512) << 20)
+        : path_(std::move(path)), requested_slots_(slots), threads_(threads),
+          device_index_(device), reserve_(reserve) {}
     ~Hy4AgentBackend() override { shutdown(); }
 
     fw::AgentVendor vendor() const override {
@@ -42,151 +39,235 @@ public:
 #endif
     }
 
-    bool init(const fw::Geometry& g, const uint64_t* blob_bytes,
-              fw::Caps& out_caps, fw::PackIdentity& out_pack, std::string& err) override {
+    bool init(const fw::Geometry& g, const uint64_t* blob_bytes, fw::Caps& caps,
+              fw::PackIdentity& pack, std::string& err) override {
         g_ = g;
-        if (!fi::compute_single_file_identity(model_path_, out_pack, err)) return false;
-
-        std::vector<uint32_t> body_bytes;
-        if (!hy4::CpuExperts::read_body_bytes(model_path_, body_bytes, err)) return false;
-        const int nl = int(body_bytes.size() / hy4::CpuExperts::kExperts);
-        if (nl != g.n_layers || g.n_expert != hy4::CpuExperts::kExperts || g.n_embd != hy4::CpuExperts::kDim) {
-            err = "franken-agent-hy4: geometry mismatch vs primary";
+        if (g.n_layers <= 0 || g.n_layers > 41 || g.n_expert != ha::kExperts ||
+            g.n_embd != ha::kDim || g.k != ha::kTopK) {
+            err = "Hy4 worker: geometry mismatch";
             return false;
         }
-        for (int32_t l = 0; l < g.n_layers; ++l) {
-            uint64_t lmax = 0;
-            for (int32_t r = 0; r < hy4::CpuExperts::kExperts; ++r) {
-                const uint64_t bb = body_bytes[size_t(l) * hy4::CpuExperts::kExperts + size_t(r)];
-                if (bb > lmax) lmax = bb;
+        if (!fi::compute_single_file_identity(path_, pack, err) || !reader_.open(path_, err)) return false;
+        const auto& dir = reader_.expert_directory();
+        const size_t total = size_t(g.n_layers) * ha::kExperts;
+        if (dir.size() != total) { err = "Hy4 worker: directory length mismatch"; return false; }
+        dir_index_.assign(total, -1);
+        size_t largest = 0;
+        for (int l = 0; l < g.n_layers; ++l) {
+            size_t layer_max = 0;
+            for (int rank = 0; rank < ha::kExperts; ++rank) {
+                const size_t di = size_t(l) * ha::kExperts + rank;
+                const auto& e = dir[di];
+                const size_t gu = sk::superblock_bytes(static_cast<sk::SkCode>(e.gu_code_id));
+                const size_t dn = sk::superblock_bytes(static_cast<sk::SkCode>(e.dn_code_id));
+                const auto& section = reader_.header().sections[4];
+                if (e.expert_id >= ha::kExperts || !gu || !dn ||
+                    e.dn_offset != 2 * ha::kDim + size_t(2 * ha::kDim) * 6 * gu ||
+                    e.body_bytes < e.dn_offset + size_t(ha::kDim) * 6 * dn ||
+                    e.body_offset > section.byte_length ||
+                    e.body_bytes > section.byte_length - e.body_offset) {
+                    err = "Hy4 worker: invalid expert body layout or unsupported codec";
+                    return false;
+                }
+                const size_t index = size_t(l) * ha::kExperts + e.expert_id;
+                if (dir_index_[index] >= 0) { err = "Hy4 worker: duplicate expert ID"; return false; }
+                dir_index_[index] = int(di);
+                layer_max = std::max(layer_max, size_t(e.body_bytes));
             }
-            if (lmax != blob_bytes[l]) {
-                err = "franken-agent-hy4: blob_bytes mismatch at layer " + std::to_string(l);
-                return false;
-            }
+            if (layer_max != blob_bytes[l]) { err = "Hy4 worker: blob_bytes mismatch"; return false; }
+            largest = std::max(largest, layer_max);
         }
-
-        const uint32_t total = uint32_t(g.n_layers * g.n_expert);
-        out_caps.max_tokens_per_window = fw::kDefaultMaxTokens;
-        out_caps.max_entries_per_window = fw::kDefaultMaxEntries;
-        out_caps.slot_count = max_slots_ > 0 ? std::min(max_slots_, total) : total;
-        out_caps.vendor = uint32_t(vendor());
-        out_caps.feature_flags = fw::kCapCompactRows;
+        try { device_ = ha::make_device(device_index_, reserve_, threads_); }
+        catch (const std::exception& e) { err = e.what(); return false; }
+        // Size against the largest body so any subsequently promoted expert fits
+        // the advertised slot count. Reserve also covers activation scratch.
+        const size_t available = device_->capacity_bytes() / largest;
+        max_slots_ = uint32_t(std::min(total, available));
+        if (requested_slots_) max_slots_ = std::min(max_slots_, requested_slots_);
+        if (!max_slots_) { err = "Hy4 worker: no expert fits the memory budget"; return false; }
+        resident_.assign(total, nullptr);
+        caps = {};
+        caps.max_tokens_per_window = fw::kDefaultMaxTokens;
+        caps.max_entries_per_window = fw::kDefaultMaxEntries;
+        caps.slot_count = max_slots_;
+        caps.vendor = uint32_t(vendor());
+        caps.feature_flags = fw::kCapCompactRows;
         return true;
     }
 
     bool open_fill(const std::vector<std::pair<int32_t, int32_t>>& pairs,
-                   std::vector<std::pair<int32_t, int32_t>>& out_loaded, std::string& err) override {
-        std::lock_guard<std::mutex> lk(mu_);
-        out_loaded.clear();
-        mask_.assign(size_t(g_.n_layers), std::vector<bool>(size_t(g_.n_expert), false));
-        const size_t limit = max_slots_ > 0 ? std::min<size_t>(pairs.size(), size_t(max_slots_)) : pairs.size();
-        for (size_t i = 0; i < limit; ++i) {
-            const auto [l, e] = pairs[i];
-            if (l < 0 || l >= g_.n_layers || e < 0 || e >= g_.n_expert) continue;
-            if (mask_[size_t(l)][size_t(e)]) continue;
-            mask_[size_t(l)][size_t(e)] = true;
-            out_loaded.emplace_back(l, e);
+                   std::vector<std::pair<int32_t, int32_t>>& loaded, std::string& err) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        clear_resident();
+        loaded.clear();
+        for (const auto& pair : pairs) {
+            if (!valid(pair.first, pair.second)) { err = "Hy4 worker: OPEN index out of bounds"; return false; }
+            const size_t index = key(pair.first, pair.second);
+            if (resident_[index]) continue;
+            if (count_ == max_slots_) break;
+            if (!load(index, err)) {
+                // A short allocation is reported in OPEN_ACK, never claimed as resident.
+                if (allocation_failed_) { err.clear(); break; }
+                return false;
+            }
+            loaded.push_back(pair);
         }
-        cpu_ = std::make_unique<hy4::CpuExperts>();
-        const int nt = threads_ > 0 ? threads_ : hy4::CpuExperts::default_threads();
-        if (!cpu_->init(model_path_, nt, &mask_, err)) {
-            cpu_.reset();
-            return false;
+        if (!loaded.empty()) {
+            const size_t index = key(loaded.front().first, loaded.front().second);
+            std::vector<float> x(ha::kDim, 0), y(ha::kDim);
+            const std::vector<ha::Job> jobs{{resident_[index],
+                reader_.expert_directory()[size_t(dir_index_[index])], 0}};
+            try { device_->compute(jobs, x.data(), 1, y.data()); }
+            catch (const std::exception& e) { err = e.what(); return false; }
         }
         return true;
     }
 
-    bool compute_slot(int32_t layer, int32_t n_tok, int32_t k, const int32_t* ids,
-                      const int32_t* kind, const float* x, float* out, std::string& err) override {
-        return compute_slot_ex(layer, n_tok, k, ids, kind, x, 0u, out, err);
+    bool promote(int32_t layer, int32_t expert, std::string& err) override {
+        if (!valid(layer, expert)) { err = "Hy4 worker: PROMOTE index out of bounds"; return false; }
+        const size_t index = key(layer, expert);
+        std::vector<uint8_t> body;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (resident_[index]) return true;
+            if (count_ >= max_slots_) { err = "Hy4 worker: no free slots"; return false; }
+        }
+        // AgentLoop calls PROMOTE on its refill thread; do disk I/O outside the
+        // compute lock, then publish only after the device copy has completed.
+        const auto& entry = reader_.expert_directory()[size_t(dir_index_[index])];
+        if (!body_reader_.is_open() && !body_reader_.open(path_, err)) return false;
+        body.resize(entry.body_bytes);
+        if (!body_reader_.pread_exact(body.data(), body.size(),
+                reader_.header().sections[4].file_offset + entry.body_offset, err)) return false;
+        std::lock_guard<std::mutex> lock(mu_);
+        if (resident_[index]) return true;
+        if (count_ >= max_slots_) { err = "Hy4 worker: no free slots"; return false; }
+        try { resident_[index] = device_->upload(body); }
+        catch (const std::exception& e) { err = e.what(); return false; }
+        ++count_;
+        return true;
     }
 
-    bool compute_slot_ex(int32_t layer, int32_t n_tok, int32_t k, const int32_t* ids,
-                         const int32_t* kind, const void* x_data, uint32_t desc_flags,
-                         float* staging_out, std::string& err) override {
-        if ((desc_flags & fw::kDescFlagActQ8_1) != 0) {
-            err = "franken-agent-hy4: q8_1 activations not supported";
+    bool demote(int32_t layer, int32_t expert, std::string& err) override {
+        if (!valid(layer, expert)) { err = "Hy4 worker: DEMOTE index out of bounds"; return false; }
+        std::lock_guard<std::mutex> lock(mu_);
+        auto& body = resident_[key(layer, expert)];
+        if (body) { device_->erase(body); body = nullptr; --count_; }
+        return true;
+    }
+
+    bool compute_slot(int32_t layer, int32_t tokens, int32_t k, const int32_t* ids,
+                      const int32_t* kind, const float* x, float* rows, std::string& err) override {
+        return compute_slot_ex(layer, tokens, k, ids, kind, x, 0, rows, err);
+    }
+    bool compute_slot_ex(int32_t layer, int32_t tokens, int32_t k, const int32_t* ids,
+                         const int32_t* kind, const void* x, uint32_t flags,
+                         float* rows, std::string& err) override {
+        if (!valid(layer, 0) || tokens <= 0 || tokens > int(fw::kDefaultMaxTokens) ||
+            k != ha::kTopK || (flags & ~fw::kDescFlagCompactOut)) {
+            err = "Hy4 worker: invalid window or activation flags";
             return false;
         }
-        const bool compact_out = (desc_flags & fw::kDescFlagCompactOut) != 0;
-        const float* x = static_cast<const float*>(x_data);
-        const int32_t P = n_tok * k;
-        constexpr int D = hy4::CpuExperts::kDim;
-
-        // Evaluate each kind==3 entry individually with unit weight (w=1.0) so the primary
-        // receives exact per-entry rows and applies its own router weights in slot order.
-        int32_t cidx = 0;
-        int32_t idx1[hy4::CpuExperts::kTopK] = {};
-        float w1[hy4::CpuExperts::kTopK] = {};
-        uint8_t use1[hy4::CpuExperts::kTopK] = {};
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!cpu_) { err = "franken-agent-hy4: backend not initialized"; return false; }
-        for (int32_t p = 0; p < P; ++p) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!device_) { err = "Hy4 worker: not initialized"; return false; }
+        std::vector<ha::Job> jobs;
+        std::vector<int> destinations;
+        for (int p = 0; p < tokens * k; ++p) {
             if (kind[p] != 3) continue;
-            const int32_t e = ids[p];
-            if (e < 0 || e >= g_.n_expert || !cpu_->resident(layer, e)) {
-                err = "franken-agent-hy4: requested expert not resident";
-                return false;
+            if (!valid(layer, ids[p]) || !resident_[key(layer, ids[p])]) {
+                err = "Hy4 worker: requested expert not resident"; return false;
             }
-            const int32_t tok = p / k;
-            const int32_t dst_row = compact_out ? cidx++ : p;
-            idx1[0] = e;
-            w1[0] = 1.0f;
-            use1[0] = 1;
-            cpu_->submit(layer, 1, x + size_t(tok) * D, idx1, w1, use1,
-                         staging_out + size_t(dst_row) * D, /*accumulate=*/false);
-            cpu_->wait();
+            const size_t index = key(layer, ids[p]);
+            destinations.push_back((flags & fw::kDescFlagCompactOut) ? int(jobs.size()) : p);
+            jobs.push_back({resident_[index], reader_.expert_directory()[size_t(dir_index_[index])], p / k});
         }
+        std::vector<float> compact(jobs.size() * ha::kDim);
+        try { device_->compute(jobs, static_cast<const float*>(x), tokens, compact.data()); }
+        catch (const std::exception& e) { err = e.what(); return false; }
+        for (size_t i = 0; i < jobs.size(); ++i)
+            std::copy_n(compact.data() + i * ha::kDim, ha::kDim, rows + size_t(destinations[i]) * ha::kDim);
         return true;
     }
 
     void shutdown() override {
-        std::lock_guard<std::mutex> lk(mu_);
-        cpu_.reset();
-        mask_.clear();
+        std::lock_guard<std::mutex> lock(mu_);
+        clear_resident();
+        device_.reset();
+        reader_.close();
+        body_reader_.close();
     }
-
 private:
-    std::string model_path_;
-    uint32_t max_slots_ = 0;
-    int threads_ = 0;
+    bool valid(int l, int e) const { return l >= 0 && l < g_.n_layers && e >= 0 && e < ha::kExperts; }
+    size_t key(int l, int e) const { return size_t(l) * ha::kExperts + size_t(e); }
+    void clear_resident() {
+        for (auto& body : resident_) if (body) { device_->erase(body); body = nullptr; }
+        count_ = 0;
+    }
+    bool load(size_t index, std::string& err) {
+        allocation_failed_ = false;
+        std::vector<uint8_t> body;
+        if (!reader_.read_expert_body(size_t(dir_index_[index]), body, err)) return false;
+        try { resident_[index] = device_->upload(body); }
+        catch (const std::bad_alloc&) { allocation_failed_ = true; err = "Hy4 worker: allocation failed"; return false; }
+        catch (const std::exception& e) { err = e.what(); return false; }
+        ++count_;
+        return true;
+    }
+    std::string path_;
+    uint32_t requested_slots_, max_slots_ = 0, count_ = 0;
+    int threads_, device_index_;
+    size_t reserve_;
+    bool allocation_failed_ = false;
     fw::Geometry g_{};
     std::mutex mu_;
-    std::vector<std::vector<bool>> mask_;
-    std::unique_ptr<hy4::CpuExperts> cpu_;
+    strata::artifact::StrataFileReader reader_;
+    fi::FileReader body_reader_;
+    std::unique_ptr<ha::Device> device_;
+    std::vector<int> dir_index_;
+    std::vector<uint8_t*> resident_;
 };
+} // namespace
 
-}  // namespace
-
+#ifndef HY4_AGENT_NO_MAIN
 int main(int argc, char** argv) {
-    std::string shm_name, model_path;
-    uint32_t max_slots = 0, wait_ms = 30000;
-    int threads = 0;
-    for (int i = 1; i + 1 < argc; i += 2) {
-        const std::string a = argv[i];
-        if (a == "--shm") shm_name = argv[i + 1];
-        else if (a == "--model" || a == "--pack" || a == "--native") model_path = argv[i + 1];
-        else if (a == "--slots") max_slots = uint32_t(std::stoul(argv[i + 1]));
-        else if (a == "--threads") threads = std::stoi(argv[i + 1]);
-        else if (a == "--wait-ms") wait_ms = uint32_t(std::stoul(argv[i + 1]));
-        else if (a == "--device" || a == "--reserve-mib") {}
-        else { std::fprintf(stderr, "franken-agent-hy4: unknown arg %s\n", a.c_str()); return 2; }
-    }
-    if (shm_name.empty() || model_path.empty()) {
-        std::fprintf(stderr, "usage: franken-agent-hy4 --shm <name> --model <Hy4-Flash.strata> [--slots N]\n");
-        return 2;
-    }
-    fa::install_agent_signal_handlers();
-    Hy4AgentBackend backend(model_path, max_slots, threads);
-    fa::AgentLoopConfig cfg{};
-    cfg.shm_name = shm_name;
-    cfg.attach_timeout_ms = wait_ms;
-    fa::AgentLoopStats stats{};
-    std::string err;
-    if (!fa::run_agent_loop(cfg, backend, stats, err)) {
-        std::fprintf(stderr, "franken-agent-hy4: %s\n", err.c_str());
+    std::string shm, model;
+    uint32_t slots = 0, wait_ms = 30000;
+    int threads = 0, device = 0;
+    size_t reserve = size_t(512) << 20;
+    try {
+        if ((argc % 2) == 0) throw std::invalid_argument("every option needs a value");
+        for (int i = 1; i < argc; i += 2) {
+            const std::string a = argv[i], value = argv[i + 1];
+            auto number = [&]() {
+                size_t used = 0;
+                if (value.empty() || value[0] == '-') throw std::invalid_argument("negative or empty numeric option");
+                const auto n = std::stoull(value, &used);
+                if (used != value.size() || n > UINT32_MAX) throw std::invalid_argument("invalid numeric option");
+                return uint32_t(n);
+            };
+            if (a == "--shm") shm = value;
+            else if (a == "--model" || a == "--pack" || a == "--native") model = value;
+            else if (a == "--slots") slots = number();
+            else if (a == "--threads") { const auto n = number(); if (n > INT32_MAX) throw std::invalid_argument("threads too large"); threads = int(n); }
+            else if (a == "--device") { const auto n = number(); if (n > INT32_MAX) throw std::invalid_argument("device too large"); device = int(n); }
+            else if (a == "--reserve-mib") reserve = size_t(number()) << 20;
+            else if (a == "--wait-ms") wait_ms = number();
+            else throw std::invalid_argument("unknown option: " + a);
+        }
+        if (shm.empty() || model.empty()) throw std::invalid_argument(
+            "usage: franken-agent-hy4-{cpu,sycl,hip,cuda} --shm NAME --model FILE [--device N] [--slots N] [--reserve-mib N] [--threads N]");
+        fa::install_agent_signal_handlers();
+        Hy4AgentBackend backend(model, slots, threads, device, reserve);
+        fa::AgentLoopConfig cfg{};
+        cfg.shm_name = shm;
+        cfg.attach_timeout_ms = wait_ms;
+        fa::AgentLoopStats stats{};
+        std::string err;
+        if (!fa::run_agent_loop(cfg, backend, stats, err)) throw std::runtime_error(err);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "franken-agent-hy4: %s\n", e.what());
         return 1;
     }
     return 0;
 }
+#endif

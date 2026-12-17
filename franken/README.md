@@ -24,7 +24,7 @@ unchanged).
 | `agent/franken_agent_ling32.cpp` | `Ling-3.2-Air` `.strata` agent (`franken-agent-ling32-{hip,cuda,sycl,cpu}`). |
 | `agent/franken_agent_inkling.cpp` | `Inkling-2-Mini` `.strata` v1.1 agent (`franken-agent-inkling-{hip,sycl,cpu}`). |
 | `agent/franken_agent_q36.cpp` | `Qwen3.6-35B-A3B` / `Ornith-1.5` GGUF agent (`franken-agent-q36-{hip,cuda,sycl,cpu}`). |
-| `agent/franken_agent_hy4.cpp` | `Hy4-Flash` `.strata` agent (`franken-agent-hy4-cpu`). |
+| `agent/franken_agent_hy4.cpp`, `agent/hy4_device*` | `Hy4-Flash` `.strata` workers (`franken-agent-hy4-{cpu,sycl,hip,cuda}`): quantized host/device residency, compact unweighted rows, warmup, bounded OPEN and PROMOTE/DEMOTE. GPU workers run Hy4 kernels, never `CpuExperts` under a GPU label. |
 | `launcher/franken_launch.py` | Cross-OS unified launcher (`strata franken ...` / `franken-strata`): Linux/Windows/macOS GPU discovery, `--engine auto\|flash-next\|q4-lite\|ling32\|inkling\|q36\|hy4`, profiling, `serve`, `serve-multi` dispatch, and clean process/shm teardown. |
 | `launcher/franken_router.py` | Cross-OS `strata franken serve-multi` supervisor & router: concurrent disjoint-GPU OpenAI/Anthropic SSE routing, GPU-conflict auto-swapper, Load/Unload control API, `/proxy/{id}/`, and self-contained dashboard at `GET /`. |
 | `tests/franken_ipc_test.cpp`, `franken_phase2_test.cpp`, `franken_phase3_test.cpp` | GPU-less cross-OS C++ unit tests (IPC/SingleFile, Profiler/Controller/Elastic KV cascade, Phase 3 `q8_1`/async `PROMOTE`/move-cost gate) run on Ubuntu, Windows, and macOS in `.github/workflows/franken-ci.yml`. |
@@ -32,6 +32,14 @@ unchanged).
 | `../tools/packaging/package_franken.py`, `../tools/packaging/build_franken_linux.sh` | Self-contained boxed Linux bundle builder (`RUNPATH $ORIGIN`, `binary_deps.py` verified). |
 
 See **[FRANKENSTRATA.md](../FRANKENSTRATA.md)** for complete Linux / Windows / macOS setup, build, profiling, `serve-multi`, and measured benchmark documentation.
+
+Hy4 now has a live Windows pooled HTTP smoke on an RX 7900 XTX HIP primary,
+Arc Pro B70 SYCL worker and CPU worker. Both workers computed real routes with
+the cost model on. A 2K smoke was followed by **128K-configured startup with
+automatic chunk selection and 329-token inference**. Neither run was a full
+128K-context stress test or benchmark; the primary used `-O1 -DNDEBUG`. The new
+CUDA worker was not compiled here, and this path does not provide Hy4 SYCL/Metal
+primary integration. See the main guide's Hy4 section for exact counters and limits.
 
 ## Quick Verification Commands
 

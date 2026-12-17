@@ -976,10 +976,18 @@ class StrataEngine:
                     use_docker=bool(item.get("docker", False)),
                     docker_image=str(item.get("docker_image", "strata-sycl-dev:latest")),
                     binary=Path(item["binary"]) if item.get("binary") else None,
+                    env={**(cfg.get("env") or {}), **(item.get("env") or {})},
                 ))
             if f_specs:
                 f_pack = fcfg.get("pack") or (args[args.index("--pack") + 1] if "--pack" in args[:-1] else "")
                 f_native = fcfg.get("native") or (args[args.index("--native") + 1] if "--native" in args[:-1] else None)
+                f_model = args[args.index("--model") + 1] if "--model" in args[:-1] else None
+                f_hy4 = (self.hy4_engine or hy4_kind.is_hy4(cfg)
+                         or str(fcfg.get("engine", "")).lower() == "hy4"
+                         or hy4_kind.is_hy4_model_path(f_native or f_model))
+                if f_hy4:
+                    # The engine may use a prepared artifact; workers need the original transformer file.
+                    f_pack = f_native or f_model or f_pack
                 f_plan = LaunchPlan(
                     primary=None,
                     agents=f_specs,
@@ -992,8 +1000,17 @@ class StrataEngine:
                 self._franken_sup = AgentSupervisor(
                     f_specs, pack_dir=str(f_pack), native_gguf=f_native,
                     bundle_dir=Path(fcfg["bundle_dir"]) if fcfg.get("bundle_dir") else None,
+                    engine="hy4" if f_hy4 else "flash-next",
+                    wait_ms=int(fcfg.get("wait_ms", 300000 if f_hy4 else 180000)),
+                    log_dir=Path(fcfg["log_dir"]) if fcfg.get("log_dir") else Path(str(log) + ".agents") if log else None,
                 )
-                self._franken_sup.start()
+                try:
+                    self._franken_sup.start()
+                except OSError as error:
+                    loading.set()
+                    if log:
+                        self.log.close()
+                    raise EngineDied(f"could not start a Franken worker: {error}") from error
         try:
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
@@ -1015,13 +1032,20 @@ class StrataEngine:
         ready_window = ENGINE_READY_S                    # (read once: a config's engine_ready_s is applied before this start)
         ready_deadline = None if ready_window is None else ReadyDeadline(ready_window, self._ready_signs)
         timed_out = False
+        agent_error = None
         while True:
+            if self._franken_sup is not None:
+                agent_error = self._franken_sup.startup_error()
+                if agent_error:
+                    break
             left = None if ready_deadline is None else ready_deadline.left()
             if left is not None and left <= 0:
                 timed_out = True
                 break
             try:
-                line = ready_q.get(timeout=left if left is None or ready_window is None else min(left, READY_POLL_S))
+                poll_agents = self._franken_sup is not None
+                wait = READY_POLL_S if poll_agents and left is None else left
+                line = ready_q.get(timeout=wait if wait is None else min(wait, READY_POLL_S))
             except queue.Empty:
                 continue
             if line is None:
@@ -1036,6 +1060,11 @@ class StrataEngine:
                 self.can_hold_batch = "holdb" in f[2:]
                 break
         loading.set()
+        if self._franken_sup is not None:
+            agent_error = agent_error or self._franken_sup.startup_error()
+        if agent_error:
+            self.close()
+            raise EngineDied(agent_error)
         if self.max_context <= 0:
             if timed_out:                               # still loading, or hung: end it, so the turn is not held for good
                 try:

@@ -621,6 +621,9 @@ int main(int argc, char** argv) {
         so.vram_experts_gb = vram_experts_gb;
         so.ram_experts_gb = ram_experts_gb;
         so.layer_split = layer_split;
+#ifdef STRATA_HAVE_FRANKEN
+        so.franken_cfg = franken_cfg;
+#endif
 #ifdef STRATA_HY4_DISTRIBUTED
         if (mpi_experts) {
             try {
@@ -735,48 +738,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (max_ctx <= 0) max_ctx = dump_dfly_batch.empty() ? (T0 + gen + 16) : (dump_dfly_gen + 512);
-    Runner r(g, max_ctx, std::max(chunk, 1));
 #ifdef STRATA_HAVE_FRANKEN
     franken::primary::EngineAdapter franken_adapter;
-    if (!franken_cfg.agent_specs.empty()) {
-        std::string ferr;
-        franken::wire::PackIdentity pid{};
-        if (!franken::ipc::compute_single_file_identity(model, pid, ferr)) {
-            fprintf(stderr, "strata-hy4: franken pack identity: %s\n", ferr.c_str());
-            return 1;
-        }
-        std::vector<uint32_t> bbytes;
-        if (!hy4::CpuExperts::read_body_bytes(model, bbytes, ferr)) {
-            fprintf(stderr, "strata-hy4: franken body bytes: %s\n", ferr.c_str());
-            return 1;
-        }
-        const int nl = int(bbytes.size() / hy4::CpuExperts::kExperts);
-        franken::wire::Geometry fg{};
-        fg.n_layers = nl;
-        fg.n_expert = hy4::CpuExperts::kExperts;
-        fg.k = hy4::CpuExperts::kTopK;
-        fg.n_embd = hy4::CpuExperts::kDim;
-        fg.max_tokens = franken::wire::kDefaultMaxTokens;
-        fg.max_entries = franken::wire::kDefaultMaxEntries;
-        fg.pack = pid;
-        std::vector<uint64_t> fblobs(size_t(nl), 0);
-        for (int l = 0; l < nl; ++l)
-            for (int rk = 0; rk < hy4::CpuExperts::kExperts; ++rk)
-                fblobs[size_t(l)] = std::max<uint64_t>(fblobs[size_t(l)], bbytes[size_t(l) * hy4::CpuExperts::kExperts + size_t(rk)]);
-        std::vector<uint8_t> claimed(size_t(nl * hy4::CpuExperts::kExperts), 0);
-        for (int l = 0; l < nl; ++l)
-            for (int e = 0; e < hy4::CpuExperts::kExperts; ++e)
-                if (!g.cpu_mask.empty() && !g.cpu_mask[size_t(l)][size_t(e)] &&
-                    (g.cold_mask.empty() || !g.cold_mask[size_t(l)][size_t(e)]))
-                    claimed[size_t(l * hy4::CpuExperts::kExperts + e)] = 1;
-        std::vector<std::pair<int32_t, int32_t>> ranked;
-        if (!franken_adapter.open_agents(franken_cfg, fg, fblobs, ranked, claimed, ferr)) {
-            fprintf(stderr, "strata-hy4: franken init: %s\n", ferr.c_str());
-            return 1;
-        }
-        r.franken_adapter = &franken_adapter;
-    }
 #endif
+    Runner r(g, max_ctx, std::max(chunk, 1));
     r.dump = dump;
     r.dump_dir = out_dir;
     r.index_topk = index_topk;
@@ -791,6 +756,12 @@ int main(int argc, char** argv) {
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
+#ifdef STRATA_HAVE_FRANKEN
+    if (!open_franken_agents(r, model, franken_cfg, franken_adapter, err)) {
+        fprintf(stderr, "strata-hy4: franken init: %s\n", err.c_str());
+        return 1;
+    }
+#endif
     if (!dump_dfly_batch.empty()) {
         return run_dump_dfly_batch(r, dump_dfly_batch, dump_dfly_out.empty() ? out_dir : dump_dfly_out, dump_dfly_gen, dump_dfly_temp, cli_samp.seed);
     }
