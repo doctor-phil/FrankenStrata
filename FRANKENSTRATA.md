@@ -611,6 +611,16 @@ curl -s http://127.0.0.1:8080/v1/models
 
 </details>
 
+### 4.2.1 FrankenStrata Studio & Cross-OS Installers (`strata franken app`)
+
+For an interactive pool builder across **Windows**, **Linux (Ubuntu)**, and **macOS**, run `python terminal/strata.py franken app` or install a desktop shortcut / app bundle with the zero-admin scripts in **[franken/install/](franken/install/README.md)**:
+
+- **Windows:** `powershell -ExecutionPolicy Bypass -File franken\install\install_windows.ps1` (or double-click `franken\install\install_windows.cmd`)
+- **Linux (Ubuntu/Debian/Fedora/Arch):** `sh franken/install/install_linux.sh`
+- **macOS (Apple Silicon):** `sh franken/install/install_macos.sh`
+
+Studio lets you group 1..N GPUs (+ optional CPU tiers) into separate or combined pools, select from all Strata-supported models that fit each pool (downloaded or not), and set a **System RAM Hard Limit** slider (`--ram-limit-pct`, default 75%). On Windows, `franken/launcher/ram_governor.py` trims already-in-VRAM file-mapped pages to OS Standby Cache right after load (`EmptyWorkingSet`) and applies a physical working-set hard cap (`QUOTA_LIMITS_HARDWS_MAX_ENABLE`) without counting WDDM VRAM commit; on Linux it uses user cgroup v2 `MemoryHigh`/`MemoryMax` when available; on macOS it applies unified-memory-safe budgets.
+
 ### 4.3 Connecting Clients (Copilot App, Claude Code, OpenCode)
 
 - **GitHub Copilot App (Custom OpenAI Provider / BYOK):** Base URL `http://127.0.0.1:8080/v1`, Model ID `<id from GET /v1/models>` (e.g. `inkling-2-mini-hip`, `qwen4-ultra-sycl`, or `flash-next-pooled`), API key `local` (or your `--api-key`).

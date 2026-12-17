@@ -70,3 +70,4 @@ jobs:
           python -m pytest -v
           terminal/tests/terminal/test_franken_launcher.py
           terminal/tests/terminal/test_franken_router.py
+          terminal/tests/terminal/test_franken_app.py

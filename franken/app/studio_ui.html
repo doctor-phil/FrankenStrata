@@ -1,0 +1,728 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FrankenStrata Studio — Multi-Pool Hardware &amp; Model Launcher</title>
+<style>
+:root{
+  --bg:#0d1117;--panel:#161b22;--card:#1c2128;--border:#30363d;--fg:#e6edf3;
+  --muted:#8b949e;--blue:#58a6ff;--green:#3fb950;--amber:#d29922;--red:#f85149;--purple:#bc8cff;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1360px;margin:0 auto;padding:18px 20px 64px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+h1{margin:0;font-size:21px;display:flex;align-items:center;gap:10px}
+.sub{color:var(--muted);font-size:12px}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border);background:var(--panel)}
+.pill.green{color:var(--green);border-color:rgba(63,185,80,.4);background:rgba(63,185,80,.12)}
+.pill.blue{color:var(--blue);border-color:rgba(88,166,255,.4);background:rgba(88,166,255,.12)}
+.pill.amber{color:var(--amber);border-color:rgba(210,153,34,.4);background:rgba(210,153,34,.12)}
+.pill.red{color:var(--red);border-color:rgba(248,81,73,.4);background:rgba(248,81,73,.12)}
+.pill.purple{color:var(--purple);border-color:rgba(188,140,255,.4);background:rgba(188,140,255,.12)}
+.btn{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:7px;padding:7px 13px;font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:6px;text-decoration:none}
+.btn:hover{border-color:var(--blue)}
+.btn.primary{background:#238636;border-color:#2ea043;color:#fff}
+.btn.primary:hover{background:#2ea043}
+.btn.danger{background:rgba(248,81,73,.14);border-color:rgba(248,81,73,.45);color:#ff7b72}
+.btn.sm{padding:4px 9px;font-size:12px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.grid2{display:grid;grid-template-columns:1.25fr 1fr;gap:14px;margin-bottom:16px}
+@media(max-width:960px){.grid2{grid-template-columns:1fr}}
+.box{background:var(--panel);border:1px solid var(--border);border-radius:11px;padding:14px 16px}
+.box h2{margin:0 0 10px;font-size:14px;color:var(--fg);display:flex;align-items:center;justify-content:space-between;gap:8px}
+.gpu-list{display:flex;gap:8px;flex-wrap:wrap}
+.gpu-chip{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:12px;display:flex;align-items:center;gap:8px}
+.gpu-chip.selectable{cursor:pointer;user-select:none}
+.gpu-chip.selected{border-color:var(--blue);background:rgba(88,166,255,.14)}
+.gpu-chip.shared{border-color:var(--amber)}
+.ram-bar-wrap{position:relative;height:14px;background:#0b0f14;border:1px solid var(--border);border-radius:999px;overflow:hidden;margin:8px 0 6px}
+.ram-bar-used{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#238636,#58a6ff);transition:width .35s}
+.ram-bar-used.warn{background:linear-gradient(90deg,#d29922,#f0883e)}
+.ram-bar-used.hot{background:linear-gradient(90deg,#f85149,#da3633)}
+.ram-bar-limit{position:absolute;top:0;bottom:0;width:3px;background:#f85149;z-index:3;box-shadow:0 0 6px #f85149}
+.slider-row{display:flex;align-items:center;gap:12px;margin-top:6px}
+input[type=range]{flex:1;accent-color:var(--blue)}
+.pools-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(560px,1fr));gap:14px;margin-top:12px}
+@media(max-width:640px){.pools-grid{grid-template-columns:1fr}}
+.pool-card{background:var(--panel);border:1px solid var(--border);border-radius:11px;padding:15px 16px;display:flex;flex-direction:column;gap:11px}
+.pool-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.pool-name{background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:6px;padding:5px 9px;font-size:14px;font-weight:600;width:230px}
+.field-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+select,input[type=text],input[type=number]{background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:12px}
+.fam-tabs{display:flex;gap:5px;flex-wrap:wrap}
+.tab{background:var(--bg);color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:3px 9px;font-size:11px;cursor:pointer}
+.tab.active{color:var(--fg);border-color:var(--blue);background:rgba(88,166,255,.14)}
+.model-list{max-height:290px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;background:var(--bg)}
+.model-row{display:grid;grid-template-columns:22px 1fr auto;gap:8px;align-items:center;padding:8px 10px;border-bottom:1px solid rgba(48,54,61,.55);cursor:pointer}
+.model-row:last-child{border-bottom:none}
+.model-row:hover{background:rgba(88,166,255,.06)}
+.model-row.selected{background:rgba(88,166,255,.14)}
+.model-row.disabled{opacity:.55}
+.m-title{font-weight:600;font-size:13px;color:var(--fg)}
+.m-meta{font-size:11px;color:var(--muted);margin-top:2px}
+.status-bar{position:sticky;bottom:0;background:rgba(22,27,34,.96);backdrop-filter:blur(8px);border-top:1px solid var(--border);padding:12px 20px;margin:18px -20px -64px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;z-index:20}
+.alert{padding:9px 12px;border-radius:8px;font-size:12px;margin-bottom:12px;border:1px solid var(--border)}
+.alert.err{background:rgba(248,81,73,.12);border-color:rgba(248,81,73,.45);color:#ff7b72}
+.alert.warn{background:rgba(210,153,34,.12);border-color:rgba(210,153,34,.45);color:#e3b341}
+.alert.ok{background:rgba(63,185,80,.12);border-color:rgba(63,185,80,.45);color:#56d364}
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.68);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}
+.modal-bg.open{display:flex}
+.modal{background:var(--panel);border:1px solid var(--border);border-radius:12px;max-width:860px;width:100%;max-height:85vh;overflow:auto;padding:18px 20px}
+pre{background:#0b0f14;border:1px solid var(--border);border-radius:8px;padding:10px;font-size:11px;overflow:auto;max-height:320px;color:#c9d1d9;white-space:pre-wrap}
+.live-cards{display:flex;gap:10px;flex-wrap:wrap;margin-top:8px}
+.live-card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:9px 12px;min-width:250px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>FrankenStrata Studio <span id="osBadge" class="pill blue">detecting…</span></h1>
+      <div class="sub">Build arbitrary multi-GPU / CPU hardware pools, pick from all Strata-supported models, and hard-cap system RAM without throttling speed.</div>
+    </div>
+    <div class="row">
+      <button class="btn sm" onclick="rescan()">Rescan Hardware</button>
+      <button class="btn sm" onclick="openFolders()">Folders &amp; Engines</button>
+      <button class="btn sm" onclick="openLogs()">View Logs</button>
+      <button class="btn sm danger" onclick="quitApp()">Quit App</button>
+    </div>
+  </header>
+
+  <div id="banner"></div>
+
+  <div class="grid2">
+    <div class="box">
+      <h2>
+        <span>Detected Hardware</span>
+        <span class="row">
+          <button class="btn sm" onclick="presetSeparate()">Separate (1 GPU / pool)</button>
+          <button class="btn sm" onclick="presetCombined()">Combined (1 big pool)</button>
+          <button class="btn sm" onclick="addPool()">+ Add Pool</button>
+          <button class="btn sm" onclick="addSimulatedGpu()" title="Add a simulated GPU to plan 3+ GPU pool layouts">+ Sim GPU</button>
+        </span>
+      </h2>
+      <div id="hwList" class="gpu-list"></div>
+      <div id="hwNote" class="sub" style="margin-top:8px"></div>
+    </div>
+
+    <div class="box">
+      <h2>
+        <span>System RAM Governor</span>
+        <span class="row">
+          <span id="ramModePill" class="pill green">active</span>
+          <button class="btn sm" onclick="trimNow()">Trim RAM Now</button>
+        </span>
+      </h2>
+      <div class="ram-bar-wrap">
+        <div id="ramUsedBar" class="ram-bar-used" style="width:0%"></div>
+        <div id="ramLimitMark" class="ram-bar-limit" style="left:75%"></div>
+      </div>
+      <div class="row" style="justify-content:space-between;font-size:12px">
+        <span id="ramText">Loading…</span>
+        <span id="ramReclaimed" class="sub"></span>
+      </div>
+      <div class="slider-row">
+        <span style="font-size:12px;white-space:nowrap">Hard RAM Limit:</span>
+        <input id="ramSlider" type="range" min="25" max="95" step="1" value="75" oninput="onRamSlide(this.value)" onchange="onRamCommit(this.value)">
+        <strong id="ramSliderVal" style="min-width:44px;text-align:right">75%</strong>
+      </div>
+      <div class="field-row" style="margin-top:8px">
+        <label><input id="chkTrim" type="checkbox" checked onchange="saveSettings()"> Auto post-load &amp; watchdog working-set trim</label>
+        <label><input id="chkHardCap" type="checkbox" checked onchange="saveSettings()"> OS hard working-set cap</label>
+      </div>
+    </div>
+  </div>
+
+  <div id="liveSection" class="box" style="display:none;margin-bottom:14px">
+    <h2>
+      <span>Active Session</span>
+      <span class="row">
+        <a id="dashLink" class="btn sm" href="http://127.0.0.1:8080/" target="_blank">Open Router Dashboard</a>
+        <span id="apiHint" class="sub"></span>
+      </span>
+    </h2>
+    <div id="liveCards" class="live-cards"></div>
+  </div>
+
+  <div id="installSection" class="box" style="display:none;margin-bottom:14px">
+    <h2>
+      <span id="installTitle">Model Install / Download</span>
+      <button class="btn sm" onclick="document.getElementById('installSection').style.display='none'">Hide</button>
+    </h2>
+    <pre id="installLog"></pre>
+  </div>
+
+  <div class="row" style="justify-content:space-between;margin-top:4px">
+    <h2 style="margin:0;font-size:15px">Hardware Pools (<span id="poolCount">0</span>)</h2>
+    <div class="sub">Assign any subset of GPUs (+ optional CPU tier) to each pool, then pick any Strata-supported model that fits.</div>
+  </div>
+  <div id="poolsGrid" class="pools-grid"></div>
+
+  <div class="status-bar">
+    <div id="footerStatus" class="sub">Ready.</div>
+    <div class="row">
+      <button id="btnStop" class="btn danger" onclick="stopModels()" disabled>Stop All Models</button>
+      <button id="btnLaunch" class="btn primary" onclick="launchPools()">Launch All Pools</button>
+    </div>
+  </div>
+</div>
+
+<!-- Folders & Engines Modal -->
+<div id="foldersModal" class="modal-bg" onclick="if(event.target===this)closeModals()">
+  <div class="modal">
+    <h2 style="margin-top:0">Model Folders, Engine Folders &amp; Runtime Libraries</h2>
+    <p class="sub">One folder path per line. No paths are hardcoded in the repo — these are saved locally to your user config.</p>
+    <label style="display:block;font-weight:600;margin:10px 0 4px">Extra Model Directories</label>
+    <textarea id="txtModelDirs" rows="3" style="width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:8px"></textarea>
+    <label style="display:block;font-weight:600;margin:10px 0 4px">Extra Engine / Build Directories</label>
+    <textarea id="txtEngineDirs" rows="3" style="width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:8px"></textarea>
+    <label style="display:block;font-weight:600;margin:10px 0 4px">Runtime Shared Library / DLL Directories (e.g. Intel oneAPI, ROCm SDK)</label>
+    <textarea id="txtLibDirs" rows="3" style="width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:8px"></textarea>
+    <div class="row" style="justify-content:flex-end;margin-top:14px">
+      <button class="btn" onclick="closeModals()">Cancel</button>
+      <button class="btn primary" onclick="saveFolders()">Save &amp; Rescan</button>
+    </div>
+  </div>
+</div>
+
+<!-- Logs Modal -->
+<div id="logsModal" class="modal-bg" onclick="if(event.target===this)closeModals()">
+  <div class="modal">
+    <h2 style="margin-top:0">Router &amp; Engine Logs</h2>
+    <div id="logsBody"></div>
+    <div class="row" style="justify-content:flex-end;margin-top:12px">
+      <button class="btn" onclick="openLogs()">Refresh</button>
+      <button class="btn primary" onclick="closeModals()">Close</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let STATE = null;
+const UI_FILTERS = {}; // poolId -> {family, search, fitsOnly, showUndownloaded}
+const FAMILIES = [
+  ['all','All'], ['qwen4','Qwen4'], ['inkling','Inkling'], ['hy4','Hy4'],
+  ['flash-next','Flash-Next'], ['ling32','Ling-3.2'], ['qwen36','Qwen3.6'], ['ornith','Ornith']
+];
+
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+
+async function api(url, opts){
+  const r = await fetch(url, opts);
+  const d = await r.json();
+  if(!r.ok && d.error) throw new Error(d.error);
+  return d;
+}
+
+function showBanner(msg, kind){
+  const el = document.getElementById('banner');
+  if(!msg){ el.innerHTML=''; return; }
+  el.innerHTML = `<div class="alert ${kind||'warn'}">${esc(msg)}</div>`;
+}
+
+function poolFilter(pid){
+  if(!UI_FILTERS[pid]) UI_FILTERS[pid] = {family:'all', search:'', fitsOnly:true, showUndownloaded:true};
+  return UI_FILTERS[pid];
+}
+
+async function loadState(renderPools=true){
+  STATE = await api('/api/state');
+  renderHeaderAndRam();
+  renderHardware();
+  renderLive();
+  renderInstallJob();
+  if(renderPools) renderPoolsGrid();
+}
+
+function renderHeaderAndRam(){
+  const os = STATE.os || 'unknown';
+  document.getElementById('osBadge').textContent = os.toUpperCase() + (STATE.memory.unified_memory ? ' (Unified)' : '');
+  const s = STATE.settings;
+  const rg = STATE.session?.router_status?.ram_governor;
+  const mem = STATE.memory;
+  const used = rg ? rg.used_gib : mem.used_gib;
+  const tot = rg ? rg.total_gib : mem.total_gib;
+  const usedPct = rg ? rg.used_pct : mem.used_pct;
+  const limPct = s.ram_limit_pct || 75;
+  const limGib = (tot * limPct / 100).toFixed(1);
+  const keepGib = Math.max(0, tot - tot * limPct / 100).toFixed(1);
+
+  document.getElementById('ramSlider').value = limPct;
+  document.getElementById('ramSliderVal').textContent = limPct + '%';
+  document.getElementById('ramLimitMark').style.left = limPct + '%';
+  const bar = document.getElementById('ramUsedBar');
+  bar.style.width = Math.min(100, usedPct).toFixed(1) + '%';
+  bar.className = 'ram-bar-used' + (usedPct >= limPct ? ' hot' : usedPct >= limPct - 10 ? ' warn' : '');
+
+  const wsTxt = rg && rg.managed_ws_gib != null ? ` • Engines WS: ${rg.managed_ws_gib} GiB` : '';
+  document.getElementById('ramText').textContent =
+    `Used ${used} / ${tot} GiB (${usedPct}%) • Hard Cap: ${limGib} GiB (keeping ${keepGib} GiB free)${wsTxt}`;
+  document.getElementById('ramReclaimed').textContent =
+    rg && rg.trims_performed > 0 ? `Trims: ${rg.trims_performed} (reclaimed ${rg.total_reclaimed_gib} GiB)` : '';
+  document.getElementById('ramModePill').textContent = rg ? rg.mode : (os === 'windows' ? 'WS-trim + hard-cap' : os);
+  document.getElementById('chkTrim').checked = !!s.ram_trim_enabled;
+  document.getElementById('chkHardCap').checked = !!s.ram_hard_cap;
+}
+
+function renderHardware(){
+  const gpus = STATE.gpus || [];
+  const el = document.getElementById('hwList');
+  if(!gpus.length){
+    el.innerHTML = '<div class="sub">No GPUs discovered. Click "+ Sim GPU" to plan a layout or check drivers.</div>';
+  } else {
+    el.innerHTML = gpus.map(g => {
+      const vc = g.vendor==='hip'?'red':g.vendor==='sycl'?'blue':g.vendor==='cuda'?'green':'purple';
+      const simBtn = g.simulated ? `<button class="btn sm danger" style="padding:1px 6px" onclick="removeSimGpu('${esc(g.id)}')">×</button>` : '';
+      return `<div class="gpu-chip">
+        <span class="pill ${vc}">${esc(g.vendor.toUpperCase())}:${g.index}</span>
+        <span><strong>${esc(g.name)}</strong> (${g.vram_gib} GiB)${g.simulated?' <em>[sim]</em>':''}</span>
+        ${simBtn}
+      </div>`;
+    }).join('');
+  }
+  const nDl = Object.keys(STATE.local_models || {}).length;
+  document.getElementById('hwNote').textContent =
+    `CPU: ${STATE.cpu_count} threads • ${nDl} of ${(STATE.catalog||[]).length} Strata catalog models downloaded locally`;
+}
+
+function renderLive(){
+  const sess = STATE.session || {};
+  const sec = document.getElementById('liveSection');
+  const btnL = document.getElementById('btnLaunch');
+  const btnS = document.getElementById('btnStop');
+  btnS.disabled = !sess.running;
+  btnL.disabled = sess.starting;
+  btnL.textContent = sess.starting ? 'Loading Models…' : (sess.running ? 'Relaunch Pools' : 'Launch All Pools');
+
+  if(sess.last_error) showBanner(sess.last_error, 'err');
+  else if(sess.warnings && sess.warnings.length) showBanner(sess.warnings.join(' | '), 'warn');
+
+  if(!sess.running){
+    sec.style.display = 'none';
+    document.getElementById('footerStatus').textContent = 'Stopped. Configure your pools and click Launch All Pools.';
+    return;
+  }
+  sec.style.display = 'block';
+  document.getElementById('dashLink').href = sess.router_url + '/';
+  document.getElementById('apiHint').textContent = `OpenAI: ${sess.router_url}/v1 • Anthropic: ${sess.router_url}`;
+  const rs = sess.router_status;
+  if(!rs){
+    document.getElementById('liveCards').innerHTML = '<div class="sub">Starting models and warming VRAM caches… (first start can take 1–3 minutes)</div>';
+    document.getElementById('footerStatus').textContent = 'Loading models into GPUs…';
+    return;
+  }
+  document.getElementById('footerStatus').textContent =
+    `Running: ${rs.loaded_count} / ${rs.total_count} pools loaded at ${sess.router_url}`;
+  document.getElementById('liveCards').innerHTML = (rs.models || []).map(m => {
+    const cls = m.state==='loaded'?'green':m.state==='error'?'red':'amber';
+    const chat = m.chat_url ? `<a class="btn sm primary" href="${esc(sess.router_url + m.chat_url)}" target="_blank">Open Chat</a>` : '';
+    return `<div class="live-card">
+      <div class="row" style="justify-content:space-between">
+        <strong>${esc(m.name)}</strong>
+        <span class="pill ${cls}">${esc(m.state)}</span>
+      </div>
+      <div class="sub" style="margin:4px 0 8px">GPUs: ${esc((m.gpus||[]).join(', '))}${m.last_error ? ' • ' + esc(m.last_error) : ''}</div>
+      <div class="row">${chat}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderInstallJob(){
+  const job = STATE.install_job || {};
+  const sec = document.getElementById('installSection');
+  if(!job.model_key) return;
+  sec.style.display = 'block';
+  const st = job.running ? 'Running…' : (job.rc === 0 ? 'Completed' : `Exited (${job.rc})`);
+  document.getElementById('installTitle').textContent = `Strata Install: ${job.model_key} (${st})`;
+  const pre = document.getElementById('installLog');
+  pre.textContent = job.log || '';
+  pre.scrollTop = pre.scrollHeight;
+}
+
+function renderPoolsGrid(){
+  const pools = STATE.settings.pools || [];
+  const gpus = STATE.gpus || [];
+  const evals = STATE.evaluation?.pools || {};
+  document.getElementById('poolCount').textContent = pools.length;
+
+  // Track which pools use each GPU to highlight simultaneous vs shared GPUs.
+  const gpuUsage = {};
+  for(const p of pools){
+    for(const gid of (p.gpus||[])){
+      gpuUsage[gid] = (gpuUsage[gid]||0) + 1;
+    }
+  }
+
+  const grid = document.getElementById('poolsGrid');
+  grid.innerHTML = pools.map((p, idx) => {
+    const pid = p.id || `pool-${idx+1}`;
+    const pe = evals[pid] || {pool_vram_gib:0, ram_share_gib:0, models:{}};
+    const flt = poolFilter(pid);
+    const assigned = new Set(p.gpus || []);
+
+    const gpuChips = gpus.map(g => {
+      const sel = assigned.has(g.id);
+      const shared = sel && (gpuUsage[g.id] > 1);
+      const vc = g.vendor==='hip'?'red':g.vendor==='sycl'?'blue':g.vendor==='cuda'?'green':'purple';
+      return `<div class="gpu-chip selectable ${sel?'selected':''} ${shared?'shared':''}" onclick="togglePoolGpu(${idx},'${esc(g.id)}')">
+        <span class="pill ${vc}">${esc(g.vendor.toUpperCase())}:${g.index}</span>
+        <span>${esc(g.name)} (${g.vram_gib}G)</span>
+        ${shared?'<span class="pill amber">swap</span>':''}
+      </div>`;
+    }).join('');
+
+    const assignedObjs = gpus.filter(g => assigned.has(g.id));
+    const primaryOpts = assignedObjs.map(g =>
+      `<option value="${esc(g.id)}" ${p.primary_gpu===g.id?'selected':''}>${esc(g.id)} — ${esc(g.name)}</option>`
+    ).join('');
+
+    const famTabs = FAMILIES.map(([fid, label]) =>
+      `<button class="tab ${flt.family===fid?'active':''}" onclick="setFilter('${esc(pid)}','family','${fid}')">${label}</button>`
+    ).join('');
+
+    const models = (STATE.catalog || []).filter(m => {
+      if(flt.family !== 'all' && m.family_id !== flt.family) return false;
+      const ev = pe.models[m.key];
+      if(flt.fitsOnly && (!ev || !ev.fits)) return false;
+      if(!flt.showUndownloaded && (!ev || !ev.downloaded)) return false;
+      if(flt.search){
+        const q = flt.search.toLowerCase();
+        const hay = `${m.family_title} ${m.variant} ${m.provider} ${m.key} ${m.about}`.toLowerCase();
+        if(!hay.includes(q)) return false;
+      }
+      return true;
+    }).sort((a,b) => {
+      const ea = pe.models[a.key] || {}, eb = pe.models[b.key] || {};
+      if(!!ea.ready_to_launch !== !!eb.ready_to_launch) return ea.ready_to_launch ? -1 : 1;
+      if(!!ea.downloaded !== !!eb.downloaded) return ea.downloaded ? -1 : 1;
+      if(!!ea.fits !== !!eb.fits) return ea.fits ? -1 : 1;
+      return (a.provider_rank - b.provider_rank) || a.key.localeCompare(b.key);
+    });
+
+    const rowsHtml = models.length ? models.map(m => {
+      const ev = pe.models[m.key] || {fits:false, tier:'Unknown', reason:'', downloaded:false};
+      const isSel = p.model_key === m.key;
+      const tierCls = !ev.fits ? 'red' : (ev.tier==='All-VRAM'||ev.tier==='Pooled VRAM') ? 'green' : ev.tier==='VRAM + RAM' ? 'blue' : 'amber';
+      const dlBadge = ev.ready_to_launch
+        ? '<span class="pill green">Ready</span>'
+        : ev.downloaded
+          ? '<span class="pill amber">Downloaded (needs engine)</span>'
+          : `<span class="pill">Not downloaded (${m.download_gb} GB)</span>`;
+      const instBtn = !ev.downloaded
+        ? `<button class="btn sm" onclick="event.stopPropagation();installModel('${esc(m.key)}')">Download</button>`
+        : '';
+      return `<div class="model-row ${isSel?'selected':''} ${ev.fits?'':'disabled'}" onclick="selectModel(${idx},'${esc(m.key)}')">
+        <input type="radio" name="model_${idx}" ${isSel?'checked':''} onchange="selectModel(${idx},'${esc(m.key)}')">
+        <div>
+          <div class="m-title">${esc(m.family_title)} — ${esc(m.variant)} <span class="sub">(${esc(m.provider)})</span></div>
+          <div class="m-meta">${esc(ev.reason || m.about)}</div>
+        </div>
+        <div class="row" style="justify-content:flex-end">
+          <span class="pill ${tierCls}">${esc(ev.tier)}</span>
+          ${dlBadge}
+          ${instBtn}
+        </div>
+      </div>`;
+    }).join('') : '<div class="sub" style="padding:14px">No models match current filters for this hardware pool.</div>';
+
+    return `<div class="pool-card">
+      <div class="pool-head">
+        <input class="pool-name" value="${esc(p.name)}" onchange="renamePool(${idx},this.value)">
+        <div class="row">
+          <span class="pill blue">Pool VRAM: ${pe.pool_vram_gib} GiB</span>
+          <span class="pill green">RAM Share: ${pe.ram_share_gib} GiB</span>
+          ${pools.length > 1 ? `<button class="btn sm danger" onclick="removePool(${idx})">Remove</button>` : ''}
+        </div>
+      </div>
+
+      <div>
+        <div class="sub" style="margin-bottom:5px">Assigned Hardware (click GPUs to include/exclude in this pool):</div>
+        <div class="gpu-list">${gpuChips}</div>
+      </div>
+
+      <div class="field-row">
+        <label>Primary:
+          <select onchange="setPoolField(${idx},'primary_gpu',this.value)">${primaryOpts || '<option value="">None</option>'}</select>
+        </label>
+        <label><input type="checkbox" ${p.include_cpu?'checked':''} onchange="setPoolField(${idx},'include_cpu',this.checked)"> + CPU Worker</label>
+        ${p.include_cpu ? `<label>Slots: <input type="number" min="16" max="4096" style="width:72px" value="${p.cpu_slots||128}" onchange="setPoolField(${idx},'cpu_slots',+this.value)"></label>` : ''}
+        <label>Context:
+          <select onchange="setPoolField(${idx},'context',+this.value)">
+            ${[8192,32768,65536,131072].map(c=>`<option value="${c}" ${(p.context||32768)===c?'selected':''}>${c/1024}K</option>`).join('')}
+          </select>
+        </label>
+      </div>
+
+      <div class="row" style="justify-content:space-between">
+        <div class="fam-tabs">${famTabs}</div>
+        <input type="text" placeholder="Search models…" value="${esc(flt.search)}" style="width:165px" oninput="setFilter('${esc(pid)}','search',this.value)">
+      </div>
+      <div class="field-row">
+        <label><input type="checkbox" ${flt.fitsOnly?'checked':''} onchange="setFilter('${esc(pid)}','fitsOnly',this.checked)"> Fits this pool</label>
+        <label><input type="checkbox" ${flt.showUndownloaded?'checked':''} onchange="setFilter('${esc(pid)}','showUndownloaded',this.checked)"> Show non-downloaded Strata models</label>
+      </div>
+      <div class="model-list">${rowsHtml}</div>
+    </div>`;
+  }).join('');
+}
+
+async function reevaluateAndSave(){
+  const res = await api('/api/evaluate', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      pools: STATE.settings.pools,
+      ram_limit_pct: STATE.settings.ram_limit_pct,
+      simulated_gpus: STATE.settings.simulated_gpus,
+    })
+  });
+  STATE.evaluation = {budget: res.budget, pools: res.pools};
+  renderHeaderAndRam();
+  renderPoolsGrid();
+  await saveSettings(false);
+}
+
+async function saveSettings(reload=false){
+  STATE.settings.ram_trim_enabled = document.getElementById('chkTrim').checked;
+  STATE.settings.ram_hard_cap = document.getElementById('chkHardCap').checked;
+  const r = await api('/api/settings', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(STATE.settings),
+  });
+  if(reload && r.state){ STATE = r.state; renderHeaderAndRam(); renderHardware(); renderPoolsGrid(); }
+}
+
+function onRamSlide(v){
+  STATE.settings.ram_limit_pct = +v;
+  renderHeaderAndRam();
+}
+async function onRamCommit(v){
+  STATE.settings.ram_limit_pct = +v;
+  await reevaluateAndSave();
+}
+
+function setFilter(pid, key, val){
+  poolFilter(pid)[key] = val;
+  renderPoolsGrid();
+}
+
+async function togglePoolGpu(poolIdx, gid){
+  const p = STATE.settings.pools[poolIdx];
+  const cur = new Set(p.gpus || []);
+  if(cur.has(gid)){ cur.delete(gid); } else { cur.add(gid); }
+  p.gpus = Array.from(cur);
+  if(!cur.has(p.primary_gpu)) p.primary_gpu = p.gpus[0] || '';
+  await reevaluateAndSave();
+}
+
+async function setPoolField(poolIdx, key, val){
+  STATE.settings.pools[poolIdx][key] = val;
+  await reevaluateAndSave();
+}
+
+async function renamePool(poolIdx, name){
+  STATE.settings.pools[poolIdx].name = name || `Pool ${poolIdx+1}`;
+  await saveSettings(false);
+}
+
+async function selectModel(poolIdx, key){
+  const p = STATE.settings.pools[poolIdx];
+  p.model_key = key;
+  const ev = STATE.evaluation?.pools?.[p.id]?.models?.[key];
+  if(ev && ev.primary_gpu_id) p.primary_gpu = ev.primary_gpu_id;
+  const cat = (STATE.catalog||[]).find(m => m.key === key);
+  if(cat) p.context = cat.default_context;
+  renderPoolsGrid();
+  await saveSettings(false);
+}
+
+async function addPool(){
+  const n = STATE.settings.pools.length + 1;
+  const used = new Set(STATE.settings.pools.flatMap(p => p.gpus || []));
+  const free = (STATE.gpus || []).find(g => !used.has(g.id)) || (STATE.gpus || [])[0];
+  STATE.settings.pools.push({
+    id: `pool-${Date.now().toString(36)}`,
+    name: `Pool ${n}`,
+    gpus: free ? [free.id] : [],
+    primary_gpu: free ? free.id : '',
+    include_cpu: false,
+    cpu_slots: 128,
+    model_key: '',
+    context: 32768,
+  });
+  await reevaluateAndSave();
+}
+
+async function removePool(idx){
+  STATE.settings.pools.splice(idx, 1);
+  await reevaluateAndSave();
+}
+
+async function presetSeparate(){
+  const gpus = STATE.gpus || [];
+  STATE.settings.pools = gpus.map((g, i) => {
+    const prev = STATE.settings.pools[i];
+    return {
+      id: `pool-${i+1}`,
+      name: `Pool ${i+1} (${g.vendor.toUpperCase()})`,
+      gpus: [g.id],
+      primary_gpu: g.id,
+      include_cpu: false,
+      cpu_slots: 128,
+      model_key: prev && prev.gpus && prev.gpus.length===1 && prev.gpus[0]===g.id ? prev.model_key : '',
+      context: 32768,
+    };
+  });
+  await reevaluateAndSave();
+  // Auto-select best downloaded fitting model per pool when blank.
+  for(let i=0;i<STATE.settings.pools.length;i++){
+    const p = STATE.settings.pools[i];
+    if(!p.model_key){
+      const pe = STATE.evaluation?.pools?.[p.id]?.models || {};
+      const best = (STATE.catalog||[]).find(m => pe[m.key]?.ready_to_launch) || (STATE.catalog||[]).find(m => pe[m.key]?.fits);
+      if(best){ p.model_key = best.key; p.context = best.default_context; }
+    }
+  }
+  await reevaluateAndSave();
+}
+
+async function presetCombined(){
+  const gpus = STATE.gpus || [];
+  const allIds = gpus.map(g => g.id);
+  const prefer = gpus.find(g => g.vendor==='cuda') || gpus.find(g => g.vendor==='hip') || gpus[0];
+  STATE.settings.pools = [{
+    id: 'pool-1',
+    name: 'Combined Pool (All Hardware)',
+    gpus: allIds,
+    primary_gpu: prefer ? prefer.id : '',
+    include_cpu: true,
+    cpu_slots: 128,
+    model_key: 'hy4/SQ-64',
+    context: 131072,
+  }];
+  await reevaluateAndSave();
+  const pe = STATE.evaluation?.pools?.['pool-1']?.models || {};
+  if(!pe['hy4/SQ-64']?.ready_to_launch){
+    const best = (STATE.catalog||[]).find(m => pe[m.key]?.ready_to_launch) || (STATE.catalog||[]).find(m => pe[m.key]?.fits);
+    if(best){ STATE.settings.pools[0].model_key = best.key; STATE.settings.pools[0].context = best.default_context; }
+    await reevaluateAndSave();
+  }
+}
+
+async function addSimulatedGpu(){
+  const sims = STATE.settings.simulated_gpus || [];
+  const idx = sims.length + 1;
+  sims.push({
+    id: `cuda:sim${idx}`,
+    vendor: 'cuda',
+    index: idx,
+    name: `Simulated NVIDIA 24GB #${idx}`,
+    vram_bytes: 24 * (1024**3),
+    vram_gib: 24.0,
+    driver: 'simulated',
+    discrete: true,
+    simulated: true,
+  });
+  STATE.settings.simulated_gpus = sims;
+  await saveSettings(true);
+}
+
+async function removeSimGpu(gid){
+  STATE.settings.simulated_gpus = (STATE.settings.simulated_gpus||[]).filter(g => g.id !== gid);
+  for(const p of (STATE.settings.pools||[])){
+    p.gpus = (p.gpus||[]).filter(x => x !== gid);
+    if(p.primary_gpu === gid) p.primary_gpu = p.gpus[0] || '';
+  }
+  await saveSettings(true);
+}
+
+async function launchPools(){
+  showBanner('Compiling pool configs and launching models…', 'ok');
+  try{
+    const res = await api('/api/launch', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(STATE.settings),
+    });
+    if(res.warnings && res.warnings.length) showBanner(res.warnings.join(' | '), 'warn');
+    else showBanner('Launching pools… Chat links will appear below as each pool becomes ready.', 'ok');
+    await loadState(false);
+  }catch(err){
+    showBanner(err.message, 'err');
+  }
+}
+
+async function stopModels(){
+  await api('/api/stop', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  showBanner('All models stopped and RAM released.', 'ok');
+  await loadState(false);
+}
+
+async function trimNow(){
+  const res = await api('/api/ram/trim', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  showBanner('Working-set trim completed.', 'ok');
+  await loadState(false);
+}
+
+async function installModel(key){
+  if(!confirm(`Start downloading/installing ${key} via Strata?\n\nLarge models can take tens of GB of disk space.`)) return;
+  try{
+    await api('/api/install-model', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({model_key: key, dry_run: false}),
+    });
+    await loadState(false);
+  }catch(err){
+    showBanner(err.message, 'err');
+  }
+}
+
+async function rescan(){
+  STATE = await api('/api/rescan', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  renderHeaderAndRam(); renderHardware(); renderPoolsGrid();
+  showBanner('Hardware, model folders, and engines rescanned.', 'ok');
+}
+
+function openFolders(){
+  document.getElementById('txtModelDirs').value = (STATE.settings.model_dirs||[]).join('\n');
+  document.getElementById('txtEngineDirs').value = (STATE.settings.engine_dirs||[]).join('\n');
+  document.getElementById('txtLibDirs').value = (STATE.settings.lib_dirs||[]).join('\n');
+  document.getElementById('foldersModal').classList.add('open');
+}
+
+async function saveFolders(){
+  const split = id => document.getElementById(id).value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  STATE.settings.model_dirs = split('txtModelDirs');
+  STATE.settings.engine_dirs = split('txtEngineDirs');
+  STATE.settings.lib_dirs = split('txtLibDirs');
+  closeModals();
+  await saveSettings(true);
+  showBanner('Folders saved and rescanned.', 'ok');
+}
+
+async function openLogs(){
+  const data = await api('/api/logs');
+  const logs = data.logs || {};
+  const keys = Object.keys(logs);
+  document.getElementById('logsBody').innerHTML = keys.length
+    ? keys.map(k => `<h3 style="font-size:13px;margin:10px 0 4px">${esc(k)}</h3><pre>${esc(logs[k])}</pre>`).join('')
+    : '<div class="sub">No active session logs yet.</div>';
+  document.getElementById('logsModal').classList.add('open');
+}
+
+function closeModals(){
+  document.querySelectorAll('.modal-bg').forEach(m => m.classList.remove('open'));
+}
+
+async function quitApp(){
+  if(!confirm('Stop all running models and close FrankenStrata Studio?')) return;
+  try{ await api('/api/quit', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}); }catch(_){}
+  document.body.innerHTML = '<div style="padding:40px;font-family:sans-serif;color:#e6edf3"><h2>FrankenStrata Studio stopped.</h2><p>You can close this window.</p></div>';
+}
+
+loadState(true);
+setInterval(() => loadState(false).catch(()=>{}), 2500);
+</script>
+</body>
+</html>

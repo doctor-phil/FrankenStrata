@@ -246,6 +246,34 @@ def _discover_gpus_windows(
         except (json.JSONDecodeError, ValueError, TypeError):
             pass
 
+    reg_vram: dict[str, int] = {}
+    if win32_controllers is None and sys.platform.startswith("win"):
+        try:
+            import winreg
+            base_path = r"SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_path) as root:
+                ridx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root, ridx)
+                        ridx += 1
+                    except OSError:
+                        break
+                    if not sub.isdigit():
+                        continue
+                    try:
+                        with winreg.OpenKey(root, sub) as k:
+                            desc, _ = winreg.QueryValueEx(k, "DriverDesc")
+                            qw, _ = winreg.QueryValueEx(k, "HardwareInformation.qwMemorySize")
+                            mem = int.from_bytes(qw, "little") if isinstance(qw, (bytes, bytearray)) else int(qw)
+                            rkey = str(desc or "").strip().lower()
+                            if rkey and mem > reg_vram.get(rkey, 0):
+                                reg_vram[rkey] = mem
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+
     # 3. PowerShell/CIM Win32_VideoController fallback (fills AMD / Intel / remaining GPUs)
     controllers: list[dict] = []
     if win32_controllers is not None:
@@ -290,6 +318,10 @@ def _discover_gpus_windows(
             vram = int(raw_ram)
         except (ValueError, TypeError):
             vram = _parse_vram_text(str(raw_ram))
+        # WMI AdapterRAM is a 32-bit uint capped at ~4 GiB; prefer 64-bit qwMemorySize when larger.
+        reg_mem = reg_vram.get(low, 0)
+        if reg_mem > vram:
+            vram = reg_mem
         discrete = True
         if v == "sycl":
             discrete = ("arc" in low) or ("b70" in low) or ("b60" in low) or ("b580" in low) or vram >= (4 << 30)
@@ -1296,6 +1328,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if raw_in and raw_in[0] == "serve-multi":
         from franken.launcher.franken_router import main as router_main
         return router_main(raw_in[1:])
+    if raw_in and raw_in[0] == "app":
+        from franken.app.studio import main as studio_main
+        return studio_main(raw_in[1:])
 
     ap = build_arg_parser()
     raw_argv = normalize_cli_argv(raw_in)

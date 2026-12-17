@@ -46,6 +46,15 @@ from franken.launcher.franken_launch import (
     _resolve_server_python,
     cleanup_shm_paths,
 )
+from franken.launcher.ram_governor import (
+    DEFAULT_RAM_LIMIT_PCT,
+    RamGovernor,
+    clamp_ram_limit_pct,
+    compute_pool_budgets,
+    linux_cgroup_prefix,
+    system_memory_info,
+    terminate_windows_tree,
+)
 
 
 def _pick_free_port(host: str = "127.0.0.1") -> int:
@@ -155,12 +164,19 @@ class MultiModelSupervisor:
         server_python: str | None = None,
         internal_host: str = "127.0.0.1",
         api_key: str | None = None,
+        ram_limit_pct: int | None = None,
+        ram_trim_enabled: bool = True,
+        ram_hard_cap: bool = True,
     ) -> None:
         self.repo_root = Path(repo_root)
         self.swap_timeout_s = float(swap_timeout_s)
         self.server_python = server_python
         self.internal_host = internal_host
         self.api_key = api_key
+        self._explicit_ram_limit = ram_limit_pct is not None
+        self.ram_limit_pct = clamp_ram_limit_pct(ram_limit_pct) if ram_limit_pct is not None else DEFAULT_RAM_LIMIT_PCT
+        self.ram_trim_enabled = bool(ram_trim_enabled)
+        self.ram_hard_cap = bool(ram_hard_cap)
         self._lock = threading.RLock()
         self._children: dict[str, _ManagedChild] = {}
         self._order: list[str] = []
@@ -169,6 +185,21 @@ class MultiModelSupervisor:
                 raise ValueError(f"duplicate model id: {e.id}")
             self._children[e.id] = _ManagedChild(entry=e)
             self._order.append(e.id)
+        self.ram_governor = RamGovernor(
+            self._active_root_pids,
+            limit_pct=self.ram_limit_pct,
+            trim_enabled=self.ram_trim_enabled,
+            hard_cap_enabled=self.ram_hard_cap,
+        )
+        self.ram_governor.start()
+
+    def _active_root_pids(self) -> list[int]:
+        with self._lock:
+            return [
+                c.proc.pid
+                for c in self._children.values()
+                if c.proc is not None and c.proc.poll() is None and c.state in ("loaded", "loading")
+            ]
 
     def model_ids(self) -> list[str]:
         return list(self._order)
@@ -185,6 +216,17 @@ class MultiModelSupervisor:
         env = dict(os.environ)
         env.update(_gpu_env_overrides(entry.gpus))
         env.update(entry.env)
+
+        if self._explicit_ram_limit and "STRATA_RAM_KEEP_GIB" not in env:
+            mem = system_memory_info()
+            if mem["total_bytes"] > 0:
+                budget = compute_pool_budgets(
+                    mem["total_bytes"],
+                    self.ram_governor.limit_pct,
+                    num_simultaneous_pools=max(1, len(self._order)),
+                    unified_memory=mem["unified_memory"],
+                )
+                env["STRATA_RAM_KEEP_GIB"] = str(budget.os_keep_gib)
 
         if entry.command:
             cmd = [c.replace("{port}", str(port)).replace("{host}", self.internal_host) for c in entry.command]
@@ -223,6 +265,17 @@ class MultiModelSupervisor:
             "--port", str(port),
             "--no-api-key",
         ]
+        if self._explicit_ram_limit and self.ram_hard_cap and sys.platform.startswith("linux"):
+            mem = system_memory_info()
+            if mem["total_bytes"] > 0:
+                budget = compute_pool_budgets(
+                    mem["total_bytes"],
+                    self.ram_governor.limit_pct,
+                    num_simultaneous_pools=max(1, len(self._order)),
+                )
+                prefix = linux_cgroup_prefix(int(budget.per_pool_ram_gib * (1024 ** 3)))
+                if prefix:
+                    cmd = [*prefix, *cmd]
         return cmd, env, temp_cfg
 
     def _spawn_process(self, cmd: list[str], env: dict[str, str], cwd: str) -> subprocess.Popen:
@@ -242,6 +295,11 @@ class MultiModelSupervisor:
         if proc is None or proc.poll() is not None:
             return
         if _is_windows() or not hasattr(os, "killpg"):
+            if _is_windows():
+                try:
+                    terminate_windows_tree(proc.pid)
+                except OSError:
+                    pass
             try:
                 proc.terminate()
             except OSError:
@@ -380,13 +438,24 @@ class MultiModelSupervisor:
             if ready and proc.poll() is None:
                 child.state = "loaded"
                 child.loaded_at = time.time()
-                return True, "loaded"
-            rc = proc.poll()
-            err = f"child server exited with code {rc}" if rc is not None else "startup health check timed out"
-            self._cleanup_child(child)
-            child.state = "error"
-            child.last_error = err
-            return False, err
+                loaded_pid = proc.pid
+            else:
+                loaded_pid = None
+                rc = proc.poll()
+                err = f"child server exited with code {rc}" if rc is not None else "startup health check timed out"
+                self._cleanup_child(child)
+                child.state = "error"
+                child.last_error = err
+                return False, err
+
+        # Outside the lock: immediately evict dead already-in-VRAM mapped file pages
+        # to OS Standby Cache and apply the configured physical working-set ceiling.
+        if loaded_pid is not None:
+            try:
+                self.ram_governor.on_model_loaded(loaded_pid)
+            except Exception:
+                pass
+        return True, "loaded"
 
     def acquire_port(self, model_id: str) -> tuple[int | None, str]:
         """Ensures `model_id` is loaded and increments its in_flight refcount."""
@@ -470,6 +539,7 @@ class MultiModelSupervisor:
             "loaded_count": sum(1 for m in models if m["loaded"]),
             "total_count": len(models),
             "models": models,
+            "ram_governor": self.ram_governor.snapshot(),
         }
 
     def models_openai_payload(self) -> dict[str, Any]:
@@ -493,6 +563,7 @@ class MultiModelSupervisor:
         }
 
     def shutdown_all(self) -> None:
+        self.ram_governor.stop()
         for cid in list(self._order):
             try:
                 self.unload_model(cid, timeout_s=2.0)
@@ -746,6 +817,25 @@ class FrankenRouterHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
 
+        if path == "/v1/ram/trim":
+            if not self._check_auth():
+                return
+            self._send_json(200, {"ok": True, "ram_governor": sup.ram_governor.trim_now()})
+            return
+
+        if path == "/v1/ram/limit":
+            if not self._check_auth():
+                return
+            body = self._read_body()
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": {"message": f"invalid JSON: {exc}", "type": "invalid_request_error"}})
+                return
+            pct = sup.ram_governor.set_limit_pct(payload.get("limit_pct", DEFAULT_RAM_LIMIT_PCT))
+            self._send_json(200, {"ok": True, "limit_pct": pct, "ram_governor": sup.ram_governor.snapshot()})
+            return
+
         # Control API: POST /v1/models/{id}/load | /unload
         if path.startswith("/v1/models/") and (path.endswith("/load") or path.endswith("/unload")):
             if not self._check_auth():
@@ -816,6 +906,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--swap-timeout", type=float, default=30.0,
                     help="Seconds to wait for in-flight requests before unloading a conflicting GPU model")
     ap.add_argument("--no-preload", action="store_true", help="Ignore preload=true flags on startup")
+    ap.add_argument("--ram-limit-pct", type=int, default=None,
+                    help="Hard system RAM ceiling percentage (25-95, default: 75 when set in config)")
+    ap.add_argument("--no-ram-trim", action="store_true",
+                    help="Disable automatic post-load / watchdog working-set trim on Windows")
     return ap
 
 
@@ -824,11 +918,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     ns = ap.parse_args(list(sys.argv[1:] if argv is None else argv))
     entries, raw_cfg = load_router_config(ns.config)
     api_key = ns.api_key if ns.api_key is not None else raw_cfg.get("api_key")
+    ram_pct = ns.ram_limit_pct if ns.ram_limit_pct is not None else raw_cfg.get("ram_limit_pct")
+    ram_trim = (not ns.no_ram_trim) and bool(raw_cfg.get("ram_trim_enabled", True))
+    ram_hard_cap = bool(raw_cfg.get("ram_hard_cap", True))
     sup = MultiModelSupervisor(
         entries,
         repo_root=REPO_ROOT,
         swap_timeout_s=float(raw_cfg.get("swap_timeout_s", ns.swap_timeout)),
         api_key=str(api_key) if api_key else None,
+        ram_limit_pct=int(ram_pct) if ram_pct is not None else None,
+        ram_trim_enabled=ram_trim,
+        ram_hard_cap=ram_hard_cap,
     )
     if not ns.no_preload:
         sup.preload_all()
