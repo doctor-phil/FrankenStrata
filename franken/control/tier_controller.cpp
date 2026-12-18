@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 
 namespace franken {
 namespace control {
@@ -423,6 +424,73 @@ void TierController::seed_from_profile(const profiler::HwProfile& prof) {
         std::fprintf(stderr, "strata franken-control: seeded CPU prior T_cpu(n) = %.3f + %.3f * n ms\n",
                      cpu_model_.a, cpu_model_.b);
     }
+}
+
+bool TierController::export_learned_profile(profiler::HwProfile& prof, uint64_t avg_blob_bytes) const {
+    const bool have_cpu = cpu_model_.ready() && cpu_model_.samples > 0;
+    bool have_any_agent = false;
+    for (size_t i = 0; i < agents_.size() && i < agent_models_.size(); ++i) {
+        if (agents_[i] != nullptr && agent_models_[i].ready() && agent_models_[i].samples > 0) {
+            have_any_agent = true;
+            break;
+        }
+    }
+    if (!have_cpu && !have_any_agent) return false;
+
+    prof.schema_version = 1;
+    if (n_layers_ > 0) prof.n_layers = n_layers_;
+    if (n_expert_ > 0) prof.n_expert = n_expert_;
+    if (avg_blob_bytes > 0) prof.avg_blob_bytes = avg_blob_bytes;
+
+    const std::time_t now = std::time(nullptr);
+    struct tm tm_utc{};
+#if defined(_WIN32)
+    ::gmtime_s(&tm_utc, &now);
+#else
+    ::gmtime_r(&now, &tm_utc);
+#endif
+    char ts[32];
+    if (std::strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", &tm_utc) > 0) {
+        prof.timestamp_utc = ts;
+    }
+
+    if (have_cpu) {
+        prof.cpu.ms_base = std::max(0.0, cpu_model_.a);
+        prof.cpu.ms_per_expert = std::max(0.0, cpu_model_.b);
+    }
+
+    const uint64_t blob_b = prof.avg_blob_bytes > 0 ? prof.avg_blob_bytes : 2048000ull;
+    for (size_t i = 0; i < agents_.size() && i < agent_models_.size(); ++i) {
+        if (agents_[i] == nullptr || !agent_models_[i].ready() || agent_models_[i].samples <= 0) continue;
+        const std::string shm = agents_[i]->shm_name();
+        const std::string vendor = agents_[i]->vendor_str();
+        profiler::GpuProfile* target = nullptr;
+        for (auto& g : prof.gpus) {
+            if (g.id == shm) { target = &g; break; }
+        }
+        if (target == nullptr) {
+            for (auto& g : prof.gpus) {
+                if (g.vendor == vendor) { target = &g; break; }
+            }
+        }
+        if (target == nullptr) {
+            prof.gpus.emplace_back();
+            target = &prof.gpus.back();
+        }
+        target->id = shm;
+        target->vendor = vendor;
+        if (target->device_name.empty()) target->device_name = vendor + " agent";
+        if (agents_[i]->allocated_slots() > 0) {
+            target->recommended_slots = agents_[i]->allocated_slots();
+        }
+        target->a_ipc_ms = std::max(0.0, agent_models_[i].a);
+        target->b_per_expert_ms = std::max(0.0, agent_models_[i].b);
+        const double cmove = agent_c_move_ms(i);
+        if (cmove > 1e-6) {
+            target->pcie_h2d_gbps = double(blob_b) / (cmove * 1e6);
+        }
+    }
+    return true;
 }
 
 double TierController::agent_c_move_ms(size_t idx) const {

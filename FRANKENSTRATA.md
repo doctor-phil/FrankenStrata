@@ -611,6 +611,30 @@ curl -s http://127.0.0.1:8080/v1/models
 
 </details>
 
+### 4.2.1 FrankenStrata Studio & Cross-OS Installers (`strata franken app`)
+
+For an interactive pool builder across **Windows**, **Linux (Ubuntu)**, and **macOS**, run `python terminal/strata.py franken app` or install a desktop shortcut / app bundle with the zero-admin scripts in **[franken/install/](franken/install/README.md)**:
+
+- **Windows:** `powershell -ExecutionPolicy Bypass -File franken\install\install_windows.ps1` (or double-click `franken\install\install_windows.cmd`)
+- **Linux (Ubuntu/Debian/Fedora/Arch):** `sh franken/install/install_linux.sh`
+- **macOS (Apple Silicon):** `sh franken/install/install_macos.sh`
+
+Studio lets you group GPUs into pools and set a **RAM safety budget**
+(`--ram-limit-pct`, default 75%). With `ram_hard_cap` enabled, reaching that
+percentage of total physical system RAM stops the router's managed pools,
+including active requests. The error appears in pool status and the Studio
+banner. Automatic reload stays blocked until the router is relaunched.
+
+This is a sampled emergency cutoff, not an OS-enforced global memory cap.
+Windows working-set limits do not include all driver memory, and GPU allocations
+can move into system RAM while idle. A Windows B70 capture reproduced this with
+no browser or inference: dedicated GPU residency fell as host RAM grew.
+Neither smaller display-GPU allocations nor short successful chat tests prove
+idle stability. Other apps can also consume RAM, and sampling may briefly
+overshoot the budget. The stop protects headroom; it does not repair driver
+eviction or promise unchanged performance. Configs without `ram_limit_pct`
+retain their previous stop behavior.
+
 ### 4.3 Connecting Clients (Copilot App, Claude Code, OpenCode)
 
 - **GitHub Copilot App (Custom OpenAI Provider / BYOK):** Base URL `http://127.0.0.1:8080/v1`, Model ID `<id from GET /v1/models>` (e.g. `inkling-2-mini-hip`, `qwen4-ultra-sycl`, or `flash-next-pooled`), API key `local` (or your `--api-key`).

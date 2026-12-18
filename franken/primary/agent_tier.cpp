@@ -300,20 +300,29 @@ bool AgentTier::check_heartbeat_alive() {
     return true;
 }
 
-uint64_t AgentTier::compute_deadline_ns() const {
+uint64_t AgentTier::compute_deadline_ns(int64_t n_tok, int32_t n_distinct) const {
     if (fixed_deadline_ms_ > 0.0) {
         return uint64_t(fixed_deadline_ms_ * 1e6);
     }
-    const uint64_t floor_ns = uint64_t(fw::kMinDeadlineMs) * 1000000ull;
+    const uint64_t tok_scale = uint64_t(std::max<int64_t>(1, n_tok));
+    const uint64_t exp_scale = uint64_t(std::max<int32_t>(1, (n_distinct + 7) / 8));
+    const uint64_t work_scale = std::max(tok_scale, exp_scale);
+#if defined(_WIN32)
+    // WDDM scheduling + Level Zero/HIP copy-engine bursts need >2 ms floor to avoid false Dead kills.
+    const uint64_t base_floor_ms = std::max<uint64_t>(fw::kMinDeadlineMs, 15ull);
+#else
+    const uint64_t base_floor_ms = std::max<uint64_t>(fw::kMinDeadlineMs, 5ull);
+#endif
+    const uint64_t floor_ns = base_floor_ms * 1000000ull * work_scale;
     if (recent_lat_ns_.size() < 8) {
         // Warmup grace before rolling p95 is populated (first JIT/AOT launches can be slower).
-        return std::max<uint64_t>(floor_ns, 50000000ull);  // 50 ms warmup
+        return std::max<uint64_t>(floor_ns, 100000000ull * work_scale);
     }
     std::vector<uint64_t> sorted(recent_lat_ns_.begin(), recent_lat_ns_.end());
     std::sort(sorted.begin(), sorted.end());
     const size_t p95_idx = std::min(sorted.size() - 1, (sorted.size() * 95) / 100);
     const uint64_t p95_ns = sorted[p95_idx];
-    return std::max<uint64_t>(floor_ns, uint64_t(fw::kDeadlineP95Multiplier) * p95_ns);
+    return std::max<uint64_t>(floor_ns, uint64_t(fw::kDeadlineP95Multiplier) * p95_ns * work_scale);
 }
 
 void AgentTier::record_latency_ns(uint64_t lat_ns) {
@@ -583,7 +592,7 @@ bool AgentTier::launch(int64_t layer,
     const bool send_q8_1 = use_q8_1_ && allow_q8_1 && ((n_embd_ & 31) == 0);
     const bool compact_out = use_compact_rows_;
 
-    const uint64_t budget_ns = compute_deadline_ns();
+    const uint64_t budget_ns = compute_deadline_ns(n_tok, active_distinct_);
     dh->payload_kind = uint32_t(fw::PayloadKind::ExpertRows);
     dh->seq = seq;
     dh->layer = int32_t(layer);

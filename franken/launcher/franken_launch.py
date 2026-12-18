@@ -44,6 +44,7 @@ class DiscoveredGpu:
     pci_id: str = ""
     drm_card: str = ""
     discrete: bool = True
+    is_display: bool = False
 
 
 @dataclass
@@ -246,6 +247,34 @@ def _discover_gpus_windows(
         except (json.JSONDecodeError, ValueError, TypeError):
             pass
 
+    reg_vram: dict[str, int] = {}
+    if win32_controllers is None and sys.platform.startswith("win"):
+        try:
+            import winreg
+            base_path = r"SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_path) as root:
+                ridx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root, ridx)
+                        ridx += 1
+                    except OSError:
+                        break
+                    if not sub.isdigit():
+                        continue
+                    try:
+                        with winreg.OpenKey(root, sub) as k:
+                            desc, _ = winreg.QueryValueEx(k, "DriverDesc")
+                            qw, _ = winreg.QueryValueEx(k, "HardwareInformation.qwMemorySize")
+                            mem = int.from_bytes(qw, "little") if isinstance(qw, (bytes, bytearray)) else int(qw)
+                            rkey = str(desc or "").strip().lower()
+                            if rkey and mem > reg_vram.get(rkey, 0):
+                                reg_vram[rkey] = mem
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+
     # 3. PowerShell/CIM Win32_VideoController fallback (fills AMD / Intel / remaining GPUs)
     controllers: list[dict] = []
     if win32_controllers is not None:
@@ -256,13 +285,14 @@ def _discover_gpus_windows(
             try:
                 r = subprocess.run(
                     [ps, "-NoProfile", "-Command",
-                     "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,PNPDeviceID | ConvertTo-Json -Compress"],
+                     "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,PNPDeviceID,CurrentHorizontalResolution | ConvertTo-Json -Compress"],
                     capture_output=True, text=True, timeout=6, check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if r.returncode == 0 and r.stdout.strip():
                     data = json.loads(r.stdout.strip())
                     controllers = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
-            except (OSError, json.JSONDecodeError):
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
                 pass
 
     for ctrl in controllers:
@@ -290,6 +320,10 @@ def _discover_gpus_windows(
             vram = int(raw_ram)
         except (ValueError, TypeError):
             vram = _parse_vram_text(str(raw_ram))
+        # WMI AdapterRAM is a 32-bit uint capped at ~4 GiB; prefer 64-bit qwMemorySize when larger.
+        reg_mem = reg_vram.get(low, 0)
+        if reg_mem > vram:
+            vram = reg_mem
         discrete = True
         if v == "sycl":
             discrete = ("arc" in low) or ("b70" in low) or ("b60" in low) or ("b580" in low) or vram >= (4 << 30)
@@ -297,9 +331,10 @@ def _discover_gpus_windows(
             discrete = ("radeon(tm) graphics" not in low) and (vram == 0 or vram >= (2 << 30))
         idx = vendor_counts[v]
         vendor_counts[v] += 1
+        is_disp = bool(ctrl.get("CurrentHorizontalResolution"))
         gpus.append(DiscoveredGpu(
             vendor=v, index=idx, name=name or f"{v.upper()} GPU {idx}",
-            vram_bytes=vram, driver=v, pci_id=pnp, discrete=discrete,
+            vram_bytes=vram, driver=v, pci_id=pnp, discrete=discrete, is_display=is_disp,
         ))
 
     return gpus
@@ -787,7 +822,7 @@ def build_primary_franken_args(plan: LaunchPlan) -> list[str]:
         args.extend(["--franken-agent", val])
     if plan.agents:
         args.extend(["--franken-cost-model", plan.cost_model])
-        if plan.profile_path is not None and plan.profile_path.is_file():
+        if plan.profile_path is not None:
             args.extend(["--franken-profile", str(plan.profile_path)])
         if plan.adapt_swaps is not None:
             args.extend(["--franken-adapt-swaps", str(plan.adapt_swaps)])
@@ -883,7 +918,10 @@ class AgentSupervisor:
                 "stderr": stderr_dst,
             }
             if is_win:
-                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                popen_kw["creationflags"] = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                )
             else:
                 popen_kw["start_new_session"] = True
             try:
@@ -1296,6 +1334,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if raw_in and raw_in[0] == "serve-multi":
         from franken.launcher.franken_router import main as router_main
         return router_main(raw_in[1:])
+    if raw_in and raw_in[0] == "app":
+        from franken.app.studio import main as studio_main
+        return studio_main(raw_in[1:])
 
     ap = build_arg_parser()
     raw_argv = normalize_cli_argv(raw_in)

@@ -119,6 +119,11 @@ public:
     // Seeds latency priors from a saved franken-hw-profile.json.
     void seed_from_profile(const profiler::HwProfile& prof);
 
+    // Exports online-learned CPU and agent latency curves (a, b, move bandwidth) into
+    // `prof`, preserving unrelated metadata from any prior profile. Returns true iff at
+    // least one live model observed enough samples to be ready.
+    bool export_learned_profile(profiler::HwProfile& prof, uint64_t avg_blob_bytes = 0) const;
+
     void set_cost_model_enabled(bool on) { cost_model_enabled_ = on; }
     bool cost_model_enabled() const { return cost_model_enabled_; }
 
