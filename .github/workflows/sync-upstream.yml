@@ -1,0 +1,76 @@
+name: Sync Strata upstream
+
+on:
+  schedule:
+    - cron: "0 8 * * *"
+      timezone: America/Los_Angeles
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-strata-main
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'doctor-phil/FrankenStrata' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      upstream: ${{ steps.merge.outputs.upstream }}
+      tree: ${{ steps.merge.outputs.tree }}
+    steps:
+      - name: Check for a clean merge
+        id: merge
+        run: |
+          git clone --quiet --no-tags --single-branch --branch main "https://github.com/$GITHUB_REPOSITORY.git" .
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --quiet --no-tags https://github.com/Niko1221/Strata.git main
+          upstream=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            echo "Already includes Strata $upstream" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git -c user.name=CI -c user.email=ci@example.invalid merge --no-commit --no-ff "$upstream"
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+
+      - name: Test the fork without write access
+        if: steps.merge.outputs.upstream || github.event_name == 'workflow_dispatch'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          python -m pip install --quiet pytest
+          python -m pytest -q terminal/tests/terminal/test_franken_{launcher,router,app}.py
+          cmake -S engine -B build-sync -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_BUILD_TESTS=ON
+          cmake --build build-sync --parallel 2 --target franken_ipc_test franken_phase2_test franken_phase3_test
+          ctest --test-dir build-sync -R '^franken_(ipc|phase2|phase3)_test$' --no-tests=error --output-on-failure
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # Recreate the tested tree on a fresh runner without executing repository code.
+      - name: Publish only the verified merge
+        env:
+          UPSTREAM: ${{ needs.verify.outputs.upstream }}
+          TREE: ${{ needs.verify.outputs.tree }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --quiet --no-checkout --no-tags --single-branch --branch main "https://github.com/$GITHUB_REPOSITORY.git" .
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --quiet --no-tags https://github.com/Niko1221/Strata.git main
+          test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM"
+          merged=$(git merge-tree --write-tree HEAD "$UPSTREAM")
+          test "$merged" = "$TREE"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          commit=$(git commit-tree "$merged" -p HEAD -p "$UPSTREAM" -m "Merge upstream Strata main into FrankenStrata")
+          gh auth setup-git
+          git push origin "$commit:refs/heads/main"
+          echo "Merged Strata $UPSTREAM into FrankenStrata at $commit" >> "$GITHUB_STEP_SUMMARY"
