@@ -86,12 +86,17 @@ def test_catalog_covers_all_strata_families_and_fit_rules():
     fit_ink = evaluate_model_fit(CATALOG_BY_KEY["inkling/SQ-20"], [xtx], ram_budget_gib=20.0)
     assert fit_ink.fits and fit_ink.tier == "All-VRAM"
 
-    # Hy4 SQ-64 cannot use Intel SYCL as primary alone, but fits when pooled with AMD XTX primary + B70 worker.
-    fit_hy4_sycl = evaluate_model_fit(CATALOG_BY_KEY["hy4/SQ-64"], [b70], ram_budget_gib=32.0)
-    assert not fit_hy4_sycl.fits and fit_hy4_sycl.tier == "Unsupported"
+    # Intel can run a standalone Hy4 engine. Only a Franken primary can coordinate workers.
+    for tier in ("SQ-64", "SQ-96", "SQ-128"):
+        hy4 = CATALOG_BY_KEY[f"hy4/{tier}"]
+        fit = evaluate_model_fit(hy4, [b70], ram_budget_gib=32.0)
+        assert fit.fits and fit.primary_gpu_id == "sycl:0" and not fit.worker_gpu_ids
+        assert not evaluate_model_fit(hy4, [b70], include_cpu=True).fits
+        assert not evaluate_model_fit(hy4, [b70, dict(b70, id="sycl:1")]).fits
+    assert not evaluate_model_fit(CATALOG_BY_KEY["hy4/GGUF-Q4_K_M"], [b70]).fits
 
     fit_hy4_pool = evaluate_model_fit(
-        CATALOG_BY_KEY["hy4/SQ-64"], [xtx, b70], include_cpu=True, ram_budget_gib=32.0,
+        CATALOG_BY_KEY["hy4/SQ-64"], [xtx, b70], include_cpu=True, ram_budget_gib=32.0, preferred_primary="sycl:0",
     )
     assert fit_hy4_pool.fits
     assert fit_hy4_pool.primary_gpu_id == "hip:0"
@@ -103,6 +108,67 @@ def test_catalog_covers_all_strata_families_and_fit_rules():
     assert not fit_nv_bad.fits
     fit_nv_ok = evaluate_model_fit(CATALOG_BY_KEY["nvfp4/NVFP4"], [rtx, b70], ram_budget_gib=32.0)
     assert fit_nv_ok.fits and fit_nv_ok.primary_gpu_id == "cuda:0"
+
+
+def test_separate_intel_pool_uses_primary_and_prepared_pack(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("franken.app.studio.discover_gpus", lambda: [])
+    monkeypatch.setattr("franken.app.studio.system_memory_info",
+                        lambda: {"total_bytes": 64 * GIB, "unified_memory": False})
+    ext = ".exe" if sys.platform.startswith("win") else ""
+    engines = tmp_path / "engines"
+    for directory, binary in (("engine-sycl", "strata"), ("qwen4-sycl", "strata"),
+                              ("hy4", "franken-agent-hy4-sycl")):
+        folder = engines / directory
+        folder.mkdir(parents=True)
+        (folder / (binary + ext)).touch()
+    gpu = {"id": "sycl:0", "vendor": "sycl", "index": 0, "vram_gib": 32.0}
+    pool = {"id": "solo", "gpus": ["sycl:0"], "model_key": "hy4/SQ-64", "context": 8192}
+    weights = tmp_path / "models" / "hy4"
+    weights.mkdir(parents=True)
+    (weights / "Hy4-Flash-SQ-64.strata").touch()
+    (weights / "Hy4-Flash-Engram-Q8.strata").touch()
+    model_dir = tmp_path / "models" / "unsloth-UD-IQ4_XS"
+    model_dir.mkdir()
+    (model_dir / "Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00001.gguf").touch()
+    ctrl = StudioController(config_dir=tmp_path / "studio", repo_root=tmp_path)
+    ctrl.gpus = [gpu]
+    ctrl.local_engines = discover_local_engines([engines], repo_root=tmp_path)
+    ctrl.local_models = discover_local_models([tmp_path / "models"])
+    before = ctrl.evaluate_pools([pool])["pools"]["solo"]["models"]
+    assert not before["hy4/SQ-64"]["ready_to_launch"]
+    assert before["hy4/SQ-64"]["blocked"] == "Needs SYCL hy4 engine"
+    assert before["unsloth/UD-IQ4_XS"]["blocked"] == "Needs prepared pack"
+
+    runner = engines / "hy4" / ("strata-hy4-sycl" + ext)
+    runner.touch()
+    pack = tmp_path / "packs" / "unsloth-ud-iq4_xs"
+    (pack / "tokenizer").mkdir(parents=True)
+    for name in ("dense.bin", "index.txt", "native_experts.txt", "tokenizer/vocab.json"):
+        (pack / name).touch()
+    ctrl.local_engines = discover_local_engines([engines], repo_root=tmp_path)
+    ctrl.local_models = discover_local_models([tmp_path / "models"])
+    assert Path(ctrl.local_engines["q4-lite"]["sycl"]).parent.name == "qwen4-sycl"
+    after = ctrl.evaluate_pools([pool])["pools"]["solo"]["models"]
+    for key in ("hy4/SQ-64", "unsloth/UD-IQ4_XS"):
+        assert after[key]["ready_to_launch"]
+        cfg, _ = compile_pools_to_router_config(
+            [dict(pool, model_key=key)], gpus=[gpu], local_models=ctrl.local_models,
+            local_engines=ctrl.local_engines, cache_root=tmp_path, prepare_artifacts=False,
+            total_ram_bytes=64 * GIB, unified_memory=False,
+        )
+        entry = cfg["models"][0]
+        assert entry["backend"] == "sycl" and "franken" not in entry
+        args = entry["args"]
+        if key == "hy4/SQ-64":
+            assert entry["exe"] == str(runner) and "--engram" in args
+        else:
+            assert Path(entry["exe"]).parent.name == "engine-sycl"
+            assert args[args.index("--pack") + 1] == str(pack)
+            assert "--expert-profile" in args and "--resident-budget-gib" not in args
+            assert entry["tokenizer"] == str(pack / "tokenizer")
 
 
 def test_three_gpu_custom_two_pool_compilation(tmp_path: Path):

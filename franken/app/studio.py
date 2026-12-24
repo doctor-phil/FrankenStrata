@@ -392,16 +392,29 @@ class StudioController:
                     wv = str(gpu_map[wid]["vendor"]).lower() if wid in gpu_map else ""
                     if wv in m.pool_worker_backends and not fam_eng.get(f"agent-{wv}"):
                         missing_workers.append(wv)
+                blocked = ""
+                if not fr.fits:
+                    blocked = fr.tier
+                elif any(g.get("simulated") for g in g_objs):
+                    blocked = "Simulated GPU"
+                elif not has_primary_eng:
+                    blocked = f"Needs {p_v.upper()} {m.engine} engine"
+                elif missing_workers:
+                    blocked = f"Needs {'/'.join(missing_workers).upper()} worker"
+                elif m.engram_required and not (local or {}).get("sidecars", {}).get("engram"):
+                    blocked = "Needs Engram"
+                elif (m.engine == "flash-next" and p_v == "sycl" and len(g_objs) == 1
+                      and not (include_cpu and fam_eng.get("agent-cpu"))
+                      and not (local or {}).get("sidecars", {}).get("pack")):
+                    blocked = "Needs prepared pack"
                 fits_map[m.key] = {
                     **fr.to_dict(),
                     "downloaded": bool(local and local.get("downloaded")),
                     "local_path": local.get("path") if local else None,
                     "has_primary_engine": has_primary_eng,
                     "missing_worker_engines": missing_workers,
-                    "ready_to_launch": bool(
-                        fr.fits and local and local.get("downloaded") and has_primary_eng and not missing_workers
-                        and not any(g.get("simulated") for g in g_objs)
-                    ),
+                    "blocked": blocked,
+                    "ready_to_launch": bool(fr.fits and local and local.get("downloaded") and not blocked),
                 }
             per_pool[pid] = {
                 "pool_vram_gib": round(sum(float(g.get("vram_gib", 0.0)) for g in g_objs), 2),

@@ -70,7 +70,6 @@ def build_full_catalog() -> list[CatalogModel]:
     all_gpu = ("cuda", "hip", "sycl", "metal")
     all_workers = ("cuda", "hip", "sycl", "cpu")
     cu_hip = ("cuda", "hip")
-    cu_hip_metal = ("cuda", "hip", "metal")
 
     items: list[CatalogModel] = [
         # ---- Qwen4-35B-A3B (.strata + GGUF, q4-lite / main route) ----
@@ -194,7 +193,7 @@ def build_full_catalog() -> list[CatalogModel]:
             engine="hy4", arch="hy4flash", format="strata",
             download_gb=129.6, weights_gib=57.6, trunk_gib=6.0, min_ram_gib=8.0,
             ssd_streaming=True, default_context=131072,
-            primary_backends=cu_hip_metal, pool_worker_backends=all_workers,
+            primary_backends=all_gpu, pool_worker_backends=all_workers,
             file_patterns=("Hy4-Flash-SQ-64.strata",),
             install_family="hy4", install_model="SQ-64", engram_required=True,
             about="Hy4-Flash SQ-64 (62 GB experts + 67.6 GB SSD Engram). Pools across HIP/CUDA primary + SYCL/HIP/CUDA/CPU workers.",
@@ -205,7 +204,7 @@ def build_full_catalog() -> list[CatalogModel]:
             engine="hy4", arch="hy4flash", format="strata",
             download_gb=157.2, weights_gib=83.3, trunk_gib=6.8, min_ram_gib=12.0,
             ssd_streaming=True, default_context=131072,
-            primary_backends=cu_hip_metal, pool_worker_backends=all_workers,
+            primary_backends=all_gpu, pool_worker_backends=all_workers,
             file_patterns=("Hy4-Flash-SQ-96.strata",),
             install_family="hy4", install_model="SQ-96", engram_required=True,
             about="Hy4-Flash SQ-96 (89.6 GB experts + SSD Engram). Ideal for large multi-GPU pools or 96+ GB RAM.",
@@ -216,7 +215,7 @@ def build_full_catalog() -> list[CatalogModel]:
             engine="hy4", arch="hy4flash", format="strata",
             download_gb=181.2, weights_gib=105.3, trunk_gib=7.6, min_ram_gib=16.0,
             ssd_streaming=True, default_context=131072,
-            primary_backends=cu_hip_metal, pool_worker_backends=all_workers,
+            primary_backends=all_gpu, pool_worker_backends=all_workers,
             file_patterns=("Hy4-Flash-SQ-128.strata",),
             install_family="hy4", install_model="SQ-128", engram_required=True,
             about="Hy4-Flash SQ-128 (113.7 GB experts + SSD Engram). Highest-precision Hy4 .strata tier.",
@@ -629,6 +628,9 @@ def pick_primary_for_model(
     if not pool_gpus:
         return None, []
     eligible = [g for g in pool_gpus if str(g.get("vendor", "")).lower() in model.primary_backends]
+    # The standalone Intel runner does not speak the Franken worker protocol.
+    if model.engine == "hy4" and len(pool_gpus) > 1:
+        eligible = [g for g in eligible if g["vendor"].lower() in ("hip", "cuda")]
     if not eligible:
         return None, list(pool_gpus)
     if preferred_primary:
@@ -665,14 +667,17 @@ def evaluate_model_fit(
         )
 
     primary, workers = pick_primary_for_model(model, pool_gpus, preferred_primary)
-    if primary is None:
+    if primary is None or (model.engine == "hy4" and primary["vendor"].lower() == "sycl" and include_cpu):
         vendors = sorted({str(g.get("vendor", "")).upper() for g in pool_gpus})
         allowed = "/".join(v.upper() for v in model.primary_backends)
+        reason = f"Requires {allowed} primary GPU (pool has {'/'.join(vendors)})."
+        if model.engine == "hy4" and model.format == "strata" and "SYCL" in vendors:
+            reason = "Use one Intel GPU without a CPU worker, or choose an AMD or NVIDIA primary for pooling."
         return FitResult(
             fits=False, tier="Unsupported", primary_gpu_id=None, worker_gpu_ids=[],
             pool_vram_gib=round(sum(float(g.get("vram_gib", 0.0)) for g in pool_gpus), 1),
             est_vram_used_gib=0.0, est_ram_used_gib=0.0, vram_coverage_pct=0,
-            reason=f"Requires {allowed} primary GPU (pool has {'/'.join(vendors)}).",
+            reason=reason,
         )
 
     # Check worker compatibility if pool has > 1 GPU.
@@ -936,6 +941,12 @@ def discover_local_models(
             size_gb = round(match_path.stat().st_size / 1e9, 2)
         except OSError:
             size_gb = m.download_gb
+        if m.engine == "flash-next" and parent.parent.name.lower() == "models":
+            # Strata stores prepared packs beside models, under the same tag.
+            pack = parent.parent.with_name("packs") / parent.name.lower()
+            required = ("dense.bin", "index.txt", "native_experts.txt", "tokenizer/vocab.json")
+            if all((pack / f).is_file() for f in required):
+                sidecars["pack"] = str(pack)
         results[m.key] = {
             "downloaded": True,
             "path": str(match_path),
@@ -971,7 +982,8 @@ def discover_local_engines(
                     pass
     # Also scan repo build dirs & standard Strata component locations.
     for sub in ("build-hip-franken", "build-sycl-franken", "build-cuda-franken", "build-hip-q4lite",
-                "build-sycl-q4lite", "build-hy4-hip", "build-hy4-sycl", "build"):
+                "build-sycl-q4lite", "build-hy4-hip", "build-hy4-sycl", "build-hy4-sycl-bmg",
+                "build-hy4-sycl-fat", "build-hy4-sycl-acm", "build"):
         cand = repo_root / sub
         if cand.is_dir():
             dirs.append(cand)
@@ -992,16 +1004,7 @@ def discover_local_engines(
     discovered: dict[str, dict[str, str]] = {}
 
     def _infer_vendor(path: Path) -> str:
-        low = str(path).lower()
-        if "sycl" in low or "intel" in low:
-            return "sycl"
-        if "cuda" in low or "nvidia" in low:
-            return "cuda"
-        if "metal" in low or "mac" in low:
-            return "metal"
-        if "hip" in low or "amd" in low or "rocm" in low:
-            return "hip"
-        # Check sibling BUILD.json if present.
+        # Package metadata wins over unrelated words in the installation path.
         bj = path.parent / "BUILD.json"
         if bj.is_file():
             try:
@@ -1011,6 +1014,15 @@ def discover_local_engines(
                     return be
             except (OSError, ValueError):
                 pass
+        low = str(path).lower()
+        if "sycl" in low or "intel" in low:
+            return "sycl"
+        if "cuda" in low or "nvidia" in low:
+            return "cuda"
+        if "metal" in low or "mac" in low:
+            return "metal"
+        if "hip" in low or "amd" in low or "rocm" in low:
+            return "hip"
         try:
             sibs = [s.name.lower() for s in path.parent.iterdir() if s.is_file() and not s.name.lower().startswith("franken-agent-")]
             if any("cudart" in s for s in sibs) and not any("amdhip" in s for s in sibs):
@@ -1044,12 +1056,15 @@ def discover_local_engines(
             if not fp.is_file():
                 continue
             name = fp.name
-            if name in primary_names:
+            if name == f"strata-hy4-sycl{ext}":
+                _record("hy4", "sycl", fp)
+            elif name in primary_names:
                 vendor = _infer_vendor(fp)
                 fams = primary_names[name]
                 # Distinguish qwen4-specific strata.exe from generic flash-next strata.exe when folder says qwen4/q4.
                 if name == f"strata{ext}" and ("qwen4" in str(d).lower() or "q4" in str(d).lower()):
-                    _record("q4-lite", vendor, fp)
+                    # A dedicated Qwen4 package takes precedence over the generic engine.
+                    discovered.setdefault("q4-lite", {})[vendor] = str(fp)
                 else:
                     for fam in fams:
                         _record(fam, vendor, fp)

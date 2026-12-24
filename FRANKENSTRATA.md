@@ -236,6 +236,23 @@ Run the macOS tests locally. For Metal builds, see [docs/MAC.md](docs/MAC.md). C
 
 ## 3. Hardware Profiling, Dynamic Controller & Elastic KV Cascade
 
+### Separate Intel pools in Studio
+
+For Hy4 SQ-64, SQ-96 or SQ-128, assign one Intel GPU and leave **+ CPU Worker**
+off. The standalone runner manages its own CPU experts. To build it on Windows,
+open a Visual Studio x64 developer shell with Intel oneAPI on the path.
+
+```powershell
+cmake -S franken/agent/hy4 -B build-hy4-sycl -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx -DHY4_AGENT_BACKEND=sycl
+cmake --build build-hy4-sycl --target strata-hy4-sycl
+```
+
+Studio scans this build directory. For an installed engine, add its directory
+in **Folders** and rescan. The Intel worker alone cannot start a pool.
+For Flash-Next, keep the prepared pack under `packs/<model-folder>` next to
+`models/<model-folder>` in the Strata data directory. Studio uses Strata's
+Intel launch settings and the pack's tokenizer.
+
 ### Hy4 mixed-vendor workers
 
 Hy4's HIP/CUDA primary can use Intel SYCL, AMD HIP, NVIDIA CUDA and CPU expert
@@ -768,9 +785,7 @@ On relevant changes, Checks runs the cleanroom check, the app install gate on Li
     for families other than the Hy4 smoke above. The throughput benchmark
     figures above are Linux measurements; no Windows pooling speedup is claimed.
   - Hy4 full 128K-prompt/KV-growth stress tests or performance/parity benchmarks.
-  - The new Hy4 CUDA worker, and Franken integration in the Hy4 SYCL/Metal
-    primary. Intel can be a worker for the HIP/CUDA primary, not the primary
-    of this new Hy4 path.
+  - The Hy4 CUDA worker and mixed-vendor pooling with a SYCL or Metal primary.
   - End-to-end live mixed-GPU runs on `strata-q36`, full 104B `Ling-3.2-Air`, and canonical `s2` packs.
 
 ## Files & Design
