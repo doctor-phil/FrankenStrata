@@ -19,13 +19,13 @@ Cross-OS, cross-vendor multi-GPU expert tiering and concurrent multi-model routi
 
 ## Engine, OS & Hardware Support Matrix
 
-| Engine Binary | Agent Binaries (`--engine`) | Model Family & Format | Hardware-Verified | CI-Compiled & Unit-Tested | Not Yet Hardware-Tested |
+| Engine Binary | Agent Binaries (`--engine`) | Model Family & Format | Hardware-Verified | Current CI coverage | Not Yet Hardware-Tested |
 | --- | --- | --- | --- | --- | --- |
-| `strata` (`flash_next`) | `franken-agent-{sycl,hip,cuda,cpu}` (`flash-next`) | Qwen3.8-Flash-Next (native IQ / canonical `s2`) | Linux RX 7900 XTX HIP + Arc Pro B70 SYCL (forward & reverse, `UD-IQ4_XS` & `Coder IQ1_M`) | Ubuntu, Windows MSVC, macOS (IPC/Phase 2/Phase 3 + launcher/router tests) | CUDA GPU, Windows GPU, macOS Metal, canonical `s2` |
-| `strata` (`q4_lite` + Q4S) | `franken-agent-{sycl,hip,cuda,cpu}` (`q4-lite`) | Qwen4-35B-A3B (`.strata` Compact/Balanced/Ultra & GGUF) | Linux RX 7900 XTX HIP + Arc Pro B70 SYCL (`Ultra.strata`, 16/16 exact, `17.50 -> 25.24 tok/s`) | Ubuntu, Windows, macOS (incl. Elastic KV cascade test) | CUDA GPU, Windows GPU, macOS Metal |
-| `strata-ling32` | `franken-agent-ling32-{hip,cuda,sycl,cpu}` (`ling32`) | Ling-3.2-Air (104B MoE, 40×512 `.strata`) | Linux HIP + CPU fixture parity (12/12 exact); HIP + SYCL AOT compiled | Ubuntu, Windows, macOS | Full 104B `.strata` live GPU run, CUDA/Windows/macOS GPU |
-| `strata-inkling` | `franken-agent-inkling-{hip,sycl,cpu}` (`inkling`) | Inkling-2-Mini (`.strata` v1.1) | Linux RX 7900 XTX HIP + Arc Pro B70 SYCL live concurrent `serve-multi` (`1.64 s` wall vs `2.74 s` serial) | Ubuntu, Windows, macOS | Cross-vendor pooled `--franken-agent` live run, CUDA/Windows/macOS GPU |
-| `strata-q36` | `franken-agent-q36-{hip,cuda,sycl,cpu}` (`q36`) | Qwen3.6-35B-A3B / Ornith-1.5 (`qwen35moe` GGUF) | HIP + SYCL AOT + CPU binaries compiled & linked | Ubuntu, Windows, macOS | Live end-to-end mixed-GPU run |
+| `strata` (`flash_next`) | `franken-agent-{sycl,hip,cuda,cpu}` (`flash-next`) | Qwen3.8-Flash-Next (native IQ / canonical `s2`) | Linux RX 7900 XTX HIP + Arc Pro B70 SYCL (forward & reverse, `UD-IQ4_XS` & `Coder IQ1_M`) | Ubuntu, Windows MSVC (IPC/Phase 2/Phase 3 + launcher/router tests) | CUDA GPU, Windows GPU, macOS Metal, canonical `s2` |
+| `strata` (`q4_lite` + Q4S) | `franken-agent-{sycl,hip,cuda,cpu}` (`q4-lite`) | Qwen4-35B-A3B (`.strata` Compact/Balanced/Ultra & GGUF) | Linux RX 7900 XTX HIP + Arc Pro B70 SYCL (`Ultra.strata`, 16/16 exact, `17.50 -> 25.24 tok/s`) | Ubuntu, Windows (incl. Elastic KV cascade test) | CUDA GPU, Windows GPU, macOS Metal |
+| `strata-ling32` | `franken-agent-ling32-{hip,cuda,sycl,cpu}` (`ling32`) | Ling-3.2-Air (104B MoE, 40×512 `.strata`) | Linux HIP + CPU fixture parity (12/12 exact); HIP + SYCL AOT compiled | Ubuntu, Windows | Full 104B `.strata` live GPU run, CUDA/Windows/macOS GPU |
+| `strata-inkling` | `franken-agent-inkling-{hip,sycl,cpu}` (`inkling`) | Inkling-2-Mini (`.strata` v1.1) | Linux RX 7900 XTX HIP + Arc Pro B70 SYCL live concurrent `serve-multi` (`1.64 s` wall vs `2.74 s` serial) | Ubuntu, Windows | Cross-vendor pooled `--franken-agent` live run, CUDA/Windows/macOS GPU |
+| `strata-q36` | `franken-agent-q36-{hip,cuda,sycl,cpu}` (`q36`) | Qwen3.6-35B-A3B / Ornith-1.5 (`qwen35moe` GGUF) | HIP + SYCL AOT + CPU binaries compiled & linked | Ubuntu, Windows | Live end-to-end mixed-GPU run |
 | `strata-hy4` (HIP/CUDA primary) | `franken-agent-hy4-{hip,cuda,sycl,cpu}` (`hy4`) | Tencent Hy4-Flash (`.strata`, S1.25/S1.5/S2–S6/S8) | Windows RX 7900 XTX HIP primary + B70 SYCL worker + CPU worker: 2K smoke and 128K-configured startup with 329-token inference; actual routes on both workers | Local Windows CPU, HIP and SYCL tests; new CUDA worker not compiled here | Full 128K prompt/KV-growth stress, performance/parity benchmark, CUDA worker, SYCL/Metal primary integration |
 
 ## Architecture
@@ -216,7 +216,7 @@ cmake --build build-win-sycl --target strata franken-agent-sycl franken-agent-q3
 <summary><b>macOS (zsh / bash)</b></summary>
 
 ```sh
-# CPU-only IPC / controller / conformance build (verified in CI on macos-latest)
+# Local CPU-only IPC / controller / conformance build
 cmake -S engine -B build-mac-cpu -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF
@@ -230,7 +230,7 @@ cmake --build build-mac-cpu --target \
 python3 -m pytest -v terminal/tests/terminal/test_franken_launcher.py terminal/tests/terminal/test_franken_router.py
 ```
 
-*Note: macOS C++ IPC, Phase 2/3 tests, and launcher/router tests run in CI on `macos-latest`. Apple Metal builds follow [docs/MAC.md](docs/MAC.md); cross-process multi-GPU Metal tiering has not yet been hardware-benchmarked.*
+Run the macOS tests locally. For Metal builds, see [docs/MAC.md](docs/MAC.md). Cross-process multi-GPU Metal tiering has not yet been hardware-benchmarked.
 
 </details>
 
@@ -744,8 +744,10 @@ Measured on the same **Ryzen 9 5900XT + AMD RX 7900 XTX 24 GB (`hip:0`) + Intel 
 
 ## 6. What Was Tested vs Not Tested
 
+On relevant changes, Checks runs the cleanroom check, the app install gate on Linux and Windows, the Linux host checks and the Windows CPU build. For the full Linux and Windows suites, choose **Actions > Checks > Run workflow**. Config snapshot, Docs and Metal build are also available on demand.
+
 - **Tested:**
-  - Multi-OS GitHub Actions CI (`.github/workflows/franken-ci.yml`): compiles and runs `franken_ipc_test` (6/6, incl. `test_single_file_pack_identity`), `franken_phase2_test` (7/7, incl. `test_elastic_kv_eviction_cascade`), `franken_phase3_test` (3/3), and `pytest` (`test_franken_launcher.py` + `test_franken_router.py`, 15/15) on **`ubuntu-latest`**, **`windows-latest`**, and **`macos-latest`**.
+  - [FrankenStrata CI](.github/workflows/franken-ci.yml) runs IPC, Phase 2, Phase 3, launcher, router and app tests on Ubuntu and Windows.
   - HIP (`gfx1100`) & SYCL (`bmg-g31` / `spir64`) builds verified for `strata` (`flash_next` & `q4_lite`), `strata-ling32`, `strata-inkling`, `strata-q36`, `strata-hy4`, `franken-profile`, and all `franken-agent-*` binaries.
   - New Windows Hy4 validation: standalone HIP primary compiled and linked;
     CPU/SYCL and CPU/HIP worker projects each passed five CTests, including

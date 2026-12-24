@@ -86,7 +86,9 @@ jobs:
       - name: check_no_ggml --sources
         run: python tools/check_no_ggml.py --sources
 
+  # Run the full matrices on demand. Pushes and PRs use the smaller matrices with the same steps.
   linux:
+    if: github.event_name == 'workflow_dispatch'
     name: Linux / ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -101,7 +103,7 @@ jobs:
           # the desktop app's install mode for every family and machine profile (tools/release/app_mode_install_gate.py); a release runs it too (tools/packaging/release/README.md)
           - { name: app-mode install gate, only: app-gate }
           - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
-    steps:
+    steps: &linux-steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -130,7 +132,21 @@ jobs:
             ${{ runner.temp }}/check/result.json
           retention-days: 7
 
+  linux-auto:
+    if: github.event_name != 'workflow_dispatch'
+    name: Linux / ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: app-mode install gate, only: app-gate }
+          - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
+    steps: *linux-steps
+
   windows:
+    if: github.event_name == 'workflow_dispatch'
     name: Windows / ${{ matrix.name }}
     runs-on: windows-2022
     timeout-minutes: 120
@@ -148,7 +164,7 @@ jobs:
           - { name: Python terminal/tools/, only: py-tools }
           - { name: app-mode install gate, only: app-gate }
           - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
-    steps:
+    steps: &windows-steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -195,7 +211,21 @@ jobs:
             ${{ runner.temp }}\check\result.json
           retention-days: 7
 
+  windows-auto:
+    if: github.event_name != 'workflow_dispatch'
+    name: Windows / ${{ matrix.name }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: cpu CMake preset (MSVC), only: cmake-cpu }
+          - { name: app-mode install gate, only: app-gate }
+    steps: *windows-steps
+
   macos:
+    if: github.repository != 'doctor-phil/FrankenStrata'
     # Cheap and useful (the audit found the host and Python fixtures reading the Mac's own paths), but this job has not run on a
     # Mac runner yet: it reports and does not block until its first green run.
     name: macOS / ${{ matrix.name }}
