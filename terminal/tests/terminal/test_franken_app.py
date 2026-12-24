@@ -115,8 +115,12 @@ def test_separate_intel_pool_uses_primary_and_prepared_pack(tmp_path: Path, monk
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("franken.app.studio.discover_gpus", lambda: [])
-    monkeypatch.setattr("franken.app.studio.system_memory_info",
-                        lambda: {"total_bytes": 64 * GIB, "unified_memory": False})
+    mem = {"total_bytes": 64 * GIB, "used_bytes": 16 * GIB, "unified_memory": False}
+    monkeypatch.setattr("franken.app.studio.system_memory_info", lambda: mem)
+    monkeypatch.setattr("franken.app.pool_planner.system_memory_info", lambda: mem)
+    monkeypatch.delenv("STRATA_MIRROR_MIB", raising=False)
+    monkeypatch.delenv("STRATA_INTEL_RESIDENT_ARENA", raising=False)
+    monkeypatch.setattr("strata_cli.launch.adopt.intel_driver", lambda: "xe")
     ext = ".exe" if sys.platform.startswith("win") else ""
     engines = tmp_path / "engines"
     for directory, binary in (("engine-sycl", "strata"), ("qwen4-sycl", "strata"),
@@ -169,6 +173,9 @@ def test_separate_intel_pool_uses_primary_and_prepared_pack(tmp_path: Path, monk
             assert args[args.index("--pack") + 1] == str(pack)
             assert "--expert-profile" in args and "--resident-budget-gib" not in args
             assert entry["tokenizer"] == str(pack / "tokenizer")
+            assert "--stream-experts" in args
+            limit = compute_pool_budgets(64 * GIB, 75, os_baseline_bytes=16 * GIB)
+            assert entry["env"]["STRATA_MIRROR_MIB"] == str(limit.flash_next_resident_gib * 1024)
 
 
 def test_three_gpu_custom_two_pool_compilation(tmp_path: Path):

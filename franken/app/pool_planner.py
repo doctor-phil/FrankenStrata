@@ -456,6 +456,17 @@ def compile_pools_to_router_config(
             engine_args = plan["args"]
             if Path(engine_args[engine_args.index("--native") + 1]) != model_path:
                 raise ValueError(f"Pool '{pool_name}': put each GGUF shard set in its own folder.")
+            if "--stream-experts" in engine_args:
+                # SYCL pins a host mirror for VRAM misses. Its default can consume other pools' RAM.
+                live = compute_pool_budgets(
+                    ram_bytes, pct, num_simultaneous_pools=len(pools),
+                    os_baseline_bytes=mem["used_bytes"], unified_memory=is_unified,
+                )
+                cap = min(budget.flash_next_resident_gib, live.flash_next_resident_gib) * 1024
+                requested = os.environ.get("STRATA_MIRROR_MIB", "")
+                if requested.isdecimal():
+                    cap = min(cap, int(requested))
+                env["STRATA_MIRROR_MIB"] = str(cap)
             engine_args.extend(["--conversation-cache-mib", str(budget.conversation_cache_mib)])
             tokenizer_path = plan["tokenizer"]
             extra_cfg = {"arch": model.arch, "drafting": "off", "log": log_file}
