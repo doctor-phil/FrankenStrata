@@ -642,6 +642,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       target_link_libraries(${_franken_gpu_agent} PRIVATE franken_ipc strata_engine strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
     endif()
   endif()
+  if(STRATA_ENABLE_HIP AND CMAKE_HIP_COMPILER_ID MATCHES "Clang")
+    # The ROCm 10.x HIP link driver (clang++) injects -rpath entries for its own runtime-library folders
+    # (e.g. <rocm>/lib/llvm/lib/...) into every linked executable.  -fno-rtlib-add-rpath suppresses that
+    # injection at link time so the package keeps its $ORIGIN-only RUNPATH: relocatable, with no
+    # build-machine ROCm paths baked in.  Clang/HIP links only; GCC and non-HIP builds are untouched.
+    target_link_options(strata PRIVATE -fno-rtlib-add-rpath)
+  endif()
   if(WIN32 AND STRATA_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the
