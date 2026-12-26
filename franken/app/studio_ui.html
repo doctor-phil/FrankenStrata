@@ -432,7 +432,7 @@ function renderPoolsGrid(){
       const dlBadge = ev.ready_to_launch
         ? '<span class="pill green">Ready</span>'
         : ev.downloaded
-          ? '<span class="pill amber">Downloaded (needs engine)</span>'
+          ? `<span class="pill amber">${esc(ev.blocked || 'Downloaded')}</span>`
           : `<span class="pill">Not downloaded (${m.download_gb} GB)</span>`;
       const instBtn = !ev.downloaded
         ? `<button class="btn sm" onclick="event.stopPropagation();installModel('${esc(m.key)}')">Download</button>`

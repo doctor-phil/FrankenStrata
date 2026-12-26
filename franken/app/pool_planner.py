@@ -410,7 +410,14 @@ def compile_pools_to_router_config(
                 }
 
         elif model.engine == "ling32":
-            tok = sidecars.get("exported_tokenizer") or sidecars.get("tokenizer_dir") or str(model_path.parent)
+            tok = sidecars.get("exported_tokenizer") or sidecars.get("tokenizer_dir")
+            if not tok:
+                tok_dir = work_root / "models" / "ling32" / "tokenizer"
+                if prepare_artifacts and not (tok_dir / "tokenizer.json").is_file():
+                    from terminal.tools import ling32_tokenizer
+
+                    ling32_tokenizer.convert_manifest(ling32_tokenizer.read_manifest(model_path), tok_dir)
+                tok = str(tok_dir)
             engine_args = [
                 "--model", str(model_path),
                 "--ctx", str(ctx),
@@ -427,6 +434,42 @@ def compile_pools_to_router_config(
                     "agents": franken_agents,
                     **({"hw_profile": hw_profile_str} if hw_profile_str else {}),
                 }
+
+        elif model.engine == "flash-next" and p_vendor == "sycl" and not franken_agents:
+            # Strata owns the per-platform Intel flags and expert profiles for prepared packs.
+            terminal_dir = REPO_ROOT / "terminal"
+            if str(terminal_dir) not in sys.path:
+                sys.path.insert(0, str(terminal_dir))
+            from strata_cli.launch import adopt
+
+            if not sidecars.get("pack"):
+                raise ValueError(f"Pool '{pool_name}': prepare the Strata pack for {model.key} first.")
+            pack = Path(sidecars["pack"])
+            plan, errors = adopt.plan(
+                family=model.install_family, model=model.install_model, model_dir=model_path.parent,
+                data_dir=pack.parent.parent, src=terminal_dir, context=ctx, kv=None, model_name=entry_id,
+                family_def={"profile": "expert-profile-coder.bin"} if model.install_family == "coder" else {},
+                log=Path(log_file), backend="sycl", pack_name=pack.name, drafting="off",
+            )
+            if not plan:
+                raise ValueError(f"Pool '{pool_name}': " + " ".join(errors))
+            engine_args = plan["args"]
+            if Path(engine_args[engine_args.index("--native") + 1]) != model_path:
+                raise ValueError(f"Pool '{pool_name}': put each GGUF shard set in its own folder.")
+            if "--stream-experts" in engine_args:
+                # SYCL pins a host mirror for VRAM misses. Its default can consume other pools' RAM.
+                live = compute_pool_budgets(
+                    ram_bytes, pct, num_simultaneous_pools=len(pools),
+                    os_baseline_bytes=mem["used_bytes"], unified_memory=is_unified,
+                )
+                cap = min(budget.flash_next_resident_gib, live.flash_next_resident_gib) * 1024
+                requested = os.environ.get("STRATA_MIRROR_MIB", "")
+                if requested.isdecimal():
+                    cap = min(cap, int(requested))
+                env["STRATA_MIRROR_MIB"] = str(cap)
+            engine_args.extend(["--conversation-cache-mib", str(budget.conversation_cache_mib)])
+            tokenizer_path = plan["tokenizer"]
+            extra_cfg = {"arch": model.arch, "drafting": "off", "log": log_file}
 
         else:
             # Generic Flash-Next / Qwen3.6 / Ornith GGUF path.
