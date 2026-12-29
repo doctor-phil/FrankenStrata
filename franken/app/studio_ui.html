@@ -493,6 +493,14 @@ function renderPoolsGrid(){
             ${ctxOpts.map(c=>`<option value="${c}" ${curCtx===c?'selected':''}>${fmtCtx(c)}</option>`).join('')}
           </select>
         </label>
+        ${pe.models[p.model_key]?.can_share_hot_experts ? `
+        <label title="Defer every Nth ranked expert to the worker at startup. Actual traffic varies.">
+          Frequent experts on worker (experimental)
+          <select onchange="setPoolField(${idx},'franken_hot_stride',+this.value)">
+            ${[[0,'Default'],[8,'12.5%'],[4,'25%'],[2,'50%']].map(([n,label])=>
+              `<option value="${n}" ${p.franken_hot_stride===n?'selected':''}>${label}</option>`).join('')}
+          </select>
+        </label>` : ''}
       </div>
 
       <div class="field-row" style="padding:6px 9px;background:var(--bg);border:1px solid var(--border);border-radius:7px">

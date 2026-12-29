@@ -779,6 +779,9 @@ def build_agent_command(
         agent_args.extend(["--slots", str(spec.slots)])
     if spec.vendor in ("hip", "cuda") or (engine == "hy4" and spec.vendor == "sycl"):
         agent_args.extend(["--device", str(spec.device_index)])
+    elif is_win and engine == "flash-next" and spec.vendor == "sycl":
+        # This worker uses the default SYCL queue and has no --device option.
+        env.setdefault("ONEAPI_DEVICE_SELECTOR", f"level_zero:{spec.device_index}")
 
     if use_docker:
         cname = docker_container_name or f"franken_agent_{os.getpid()}_{spec.shm_name.lstrip('/')}"

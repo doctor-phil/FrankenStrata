@@ -29,8 +29,11 @@ from franken.launcher.ram_governor import (
 )
 
 
-def pool_profile_path(work_root: Path, pool_id: str) -> Path:
-    """Canonical per-pool hardware profile path (`<work_root>/profiles/<pool_id>-hw-profile.json`)."""
+def pool_profile_path(work_root: Path, pool_id: str, model_key: str = "") -> Path:
+    """Keep Flash-Next measurements separate from the same pool's other models."""
+    model = CATALOG_BY_KEY.get(model_key)
+    if model and model.engine == "flash-next":
+        pool_id = f"{pool_id}-{model_key}"
     safe = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in str(pool_id or "pool")).strip("-") or "pool"
     return Path(work_root) / "profiles" / f"{safe}-hw-profile.json"
 
@@ -238,12 +241,6 @@ def compile_pools_to_router_config(
         p_index = int(primary.get("index", 0))
 
         fam_engines = local_engines.get(model.engine, {})
-        primary_exe = fam_engines.get(p_vendor)
-        if not primary_exe:
-            raise ValueError(
-                f"No '{model.engine}' engine binary found for {p_vendor.upper()} in pool '{pool_name}'. "
-                f"Add the engine directory in Folders or install the {p_vendor.upper()} engine."
-            )
 
         model_path = Path(local["path"])
         sidecars = local.get("sidecars") or {}
@@ -267,8 +264,9 @@ def compile_pools_to_router_config(
                 continue
             w_bin = fam_engines.get(f"agent-{w_vendor}")
             if not w_bin:
+                family = "" if model.engine == "flash-next" else f"{model.engine}-"
                 raise ValueError(
-                    f"Pool '{pool_name}' needs 'franken-agent-{model.engine}-{w_vendor}' binary for pooled worker {w['id']}."
+                    f"Pool '{pool_name}' needs 'franken-agent-{family}{w_vendor}' binary for pooled worker {w['id']}."
                 )
             franken_agents.append({
                 "vendor": w_vendor,
@@ -290,6 +288,16 @@ def compile_pools_to_router_config(
             elif len(workers) > 0:
                 warnings.append(f"Pool '{pool_name}': CPU worker binary not found; using primary CPU fallback instead.")
 
+        mixed_flash = model.engine == "flash-next" and model.format == "gguf" and bool(franken_agents)
+        primary_exe = fam_engines.get(f"mixed-{p_vendor}" if mixed_flash else p_vendor)
+        if not primary_exe:
+            if mixed_flash:
+                raise ValueError(f"Pool '{pool_name}' needs a {p_vendor.upper()} Flash-Next engine with --franken-agent support.")
+            raise ValueError(
+                f"No '{model.engine}' engine binary found for {p_vendor.upper()} in pool '{pool_name}'. "
+                f"Add the engine directory in Folders or install the {p_vendor.upper()} engine."
+            )
+
         overlap = bool(set(gpu_ids) & used_gpus_preload)
         preload = not overlap
         if preload:
@@ -301,9 +309,11 @@ def compile_pools_to_router_config(
         entry_id = "".join(ch if ch.isalnum() or ch in "-." else "-" for ch in entry_id).strip("-")
         log_file = str(logs / f"{entry_id}.log")
         optimize_cm = bool(pool.get("optimize_cost_model", False))
-        prof_path = Path(pool["profile_path"]) if pool.get("profile_path") else pool_profile_path(work_root, pool_id)
+        prof_path = Path(pool["profile_path"]) if pool.get("profile_path") else pool_profile_path(work_root, pool_id, model.key)
         hw_profile_str: str | None = None
-        if optimize_cm and franken_agents:
+        if optimize_cm and mixed_flash and not prof_path.is_file():
+            warnings.append(f"Pool '{pool_name}': no Flash-Next hardware profile yet. Learning costs online.")
+        elif optimize_cm and franken_agents:
             prof_path.parent.mkdir(parents=True, exist_ok=True)
             hw_profile_str = str(prof_path)
 
@@ -435,8 +445,8 @@ def compile_pools_to_router_config(
                     **({"hw_profile": hw_profile_str} if hw_profile_str else {}),
                 }
 
-        elif model.engine == "flash-next" and p_vendor == "sycl" and not franken_agents:
-            # Strata owns the per-platform Intel flags and expert profiles for prepared packs.
+        elif mixed_flash or (model.engine == "flash-next" and p_vendor == "sycl" and not franken_agents):
+            # The primary and its workers must use the same prepared pack and native shards.
             terminal_dir = REPO_ROOT / "terminal"
             if str(terminal_dir) not in sys.path:
                 sys.path.insert(0, str(terminal_dir))
@@ -449,7 +459,7 @@ def compile_pools_to_router_config(
                 family=model.install_family, model=model.install_model, model_dir=model_path.parent,
                 data_dir=pack.parent.parent, src=terminal_dir, context=ctx, kv=None, model_name=entry_id,
                 family_def={"profile": "expert-profile-coder.bin"} if model.install_family == "coder" else {},
-                log=Path(log_file), backend="sycl", pack_name=pack.name, drafting="off",
+                log=Path(log_file), backend=p_vendor, pack_name=pack.name, drafting="off",
             )
             if not plan:
                 raise ValueError(f"Pool '{pool_name}': " + " ".join(errors))
@@ -470,6 +480,22 @@ def compile_pools_to_router_config(
             engine_args.extend(["--conversation-cache-mib", str(budget.conversation_cache_mib)])
             tokenizer_path = plan["tokenizer"]
             extra_cfg = {"arch": model.arch, "drafting": "off", "log": log_file}
+            if mixed_flash:
+                if p_vendor != "sycl":
+                    engine_args.extend(["--resident-budget-gib", str(budget.flash_next_resident_gib)])
+                stride = pool.get("franken_hot_stride", 0)
+                if stride and len(franken_agents) == 1 and franken_agents[0]["vendor"] != "cpu":
+                    if stride not in (2, 4, 8):
+                        raise ValueError("Flash-Next worker stride must be 0, 2, 4 or 8.")
+                    if fam_engines.get(f"hot-stride-{p_vendor}") == primary_exe:
+                        engine_args.extend(["--franken-hot-stride", str(stride)])
+                    else:
+                        warnings.append(f"Pool '{pool_name}': this engine does not support sharing hot experts.")
+                extra_cfg["franken"] = {
+                    "enabled": True, "engine": model.engine, "pack": str(pack),
+                    "native": str(model_path), "cost_model": "on", "agents": franken_agents,
+                    **({"hw_profile": hw_profile_str} if hw_profile_str else {}),
+                }
 
         else:
             # Generic Flash-Next / Qwen3.6 / Ornith GGUF path.
