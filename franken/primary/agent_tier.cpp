@@ -13,6 +13,17 @@ namespace primary {
 namespace fw = franken::wire;
 namespace fi = franken::ipc;
 
+ExpertRanking primary_fill_order(const ExpertRanking& ranked, size_t stride) {
+    if (stride < 2 || stride > ranked.size()) return ranked;
+    ExpertRanking order;
+    order.reserve(ranked.size());
+    for (size_t i = 0; i < ranked.size(); ++i)
+        if ((i + 1) % stride != 0) order.push_back(ranked[i]);
+    for (size_t i = stride - 1; i < ranked.size(); i += stride)
+        order.push_back(ranked[i]);
+    return order;
+}
+
 bool parse_agent_spec(const std::string& arg, AgentSpec& out, std::string& err) {
     out = AgentSpec{};
     if (arg.empty()) {

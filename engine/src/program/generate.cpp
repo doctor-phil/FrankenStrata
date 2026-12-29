@@ -1233,6 +1233,8 @@ struct Options {
     int64_t peer_prefill_rows = -1;
     /// FrankenStrata: opt-in foreign-vendor agent tiers (--franken-agent <shm>[,slots=N], repeatable).
     std::vector<std::string> franken_agents;
+    int franken_hot_stride = 0;
+    bool franken_primary_timing = false;
     double franken_deadline_ms = 0.0;
     std::string franken_capture_windows;
     std::string franken_profile;
@@ -1753,6 +1755,8 @@ void usage() {
                  "  --franken-deadline-ms MS  FrankenStrata: override per-layer agent salvage deadline in ms\n"
                  "                       (default 0 = adaptive max(2 ms, 8 x rolling p95))\n"
                  "  --franken-profile FILE  FrankenStrata: load franken-hw-profile.json to seed controller latency priors\n"
+                 "  --franken-hot-stride 0|2|4|8  defer every Nth ranked expert to one worker (default 0 = off)\n"
+                 "  --franken-primary-timing  use STRATA_VERIFY_PROFILE hit timings in worker dispatch (off by default)\n"
                  "  --franken-adapt-swaps N  FrankenStrata: max dynamic PROMOTE/DEMOTE swaps per agent per adapt round\n"
                  "                       (default -1 = match --adapt-swaps; 0 = static agent residency)\n"
                  "  --franken-cost-model on|off  FrankenStrata: online latency cost-model dispatch gating (default on)\n"
@@ -4913,6 +4917,15 @@ int main(int argc, char** argv) {
         else if (a == "--franken-agent") o.franken_agents.push_back(next("--franken-agent"));
         else if (a == "--franken-deadline-ms") o.franken_deadline_ms = std::atof(next("--franken-deadline-ms"));
         else if (a == "--franken-profile") o.franken_profile = next("--franken-profile");
+        else if (a == "--franken-primary-timing") o.franken_primary_timing = true;
+        else if (a == "--franken-hot-stride") {
+            const std::string v = next("--franken-hot-stride");
+            if (v != "0" && v != "2" && v != "4" && v != "8") {
+                std::fprintf(stderr, "strata generate: --franken-hot-stride expects 0, 2, 4 or 8\n");
+                return 2;
+            }
+            o.franken_hot_stride = std::atoi(v.c_str());
+        }
         else if (a == "--franken-adapt-swaps") o.franken_adapt_swaps = std::atoi(next("--franken-adapt-swaps"));
         else if (a == "--franken-cost-model") {
             const std::string v = next("--franken-cost-model");
@@ -12512,6 +12525,20 @@ int main(int argc, char** argv) {
             o.expert_cache = (int) fit;
         }
     }
+    // Size the primary slots in the same order we will fill them. Keep the
+    // original ranking for the worker, including higher ranks that did not fit.
+    franken::primary::ExpertRanking worker_ranking;
+    if (o.franken_hot_stride > 0 && !profile.empty()) {
+        if (o.franken_agents.size() != 1 || !stages.empty() || peer_on(o) ||
+            o.expert_cache_per_layer || o.remote_expert_opt ||
+            std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
+            std::fprintf(stderr, "strata generate: --franken-hot-stride needs one agent and a shared primary cache without other GPU tiers\n");
+            return 2;
+        }
+        worker_ranking.swap(profile);
+        profile = franken::primary::primary_fill_order(worker_ranking, o.franken_hot_stride);
+        std::fprintf(stderr, "strata generate: FrankenStrata worker rank stride %d\n", o.franken_hot_stride);
+    }
     // plan v0.3 P6: a native pack's blobs differ per layer, so the same VRAM holds more experts than slots of
     // the largest blob would. The shared cache below sizes slots in profile order.
     // #369: that list does not match --expert-cache-per-layer. A range is layer * quota + n, so a size cut for
@@ -13976,12 +14003,19 @@ int main(int argc, char** argv) {
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     std::vector<std::unique_ptr<franken::primary::AgentTier>> franken_tiers;
     franken::control::TierController franken_ctrl;
+    std::atomic<uint64_t> primary_hit_ns{0};
+    if (o.franken_primary_timing && (o.franken_agents.empty() || !std::getenv("STRATA_VERIFY_PROFILE"))) {
+        std::fprintf(stderr, "strata generate: --franken-primary-timing needs --franken-agent and STRATA_VERIFY_PROFILE=1\n");
+        return 2;
+    }
     Drive drive;
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
     // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
     const bool disjoint_adapt = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_DISJOINT_ADAPT"); return v != nullptr && std::atoi(v) != 0; }();
     auto helper_holds = [&](int64_t l, int32_t e) -> bool {
+        if (!worker_ranking.empty() && !franken_tiers.empty() && franken_tiers.front()->holds(l, e))
+            return true;
         if (!disjoint_adapt) return false;
         for (int r = 0; r < drive.d.remote_count; ++r)
             if (drive.d.remote[r]->holds(l, e)) return true;
@@ -14039,7 +14073,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
             auto tier = std::make_unique<franken::primary::AgentTier>();
-            if (!tier->open(spec, fg, fblobs, profile, claimed, o.franken_deadline_ms,
+            const auto& ranked = worker_ranking.empty() ? profile : worker_ranking;
+            if (!tier->open(spec, fg, fblobs, ranked, claimed, o.franken_deadline_ms,
                             /*hello_timeout_ms=*/60000, /*open_timeout_ms=*/180000, err)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
@@ -20015,6 +20050,7 @@ int main(int argc, char** argv) {
             }
         }
         drive.d.plan = ver.plan_sink();
+        if (o.franken_primary_timing) drive.d.plan->primary_hit_ns = &primary_hit_ns;
         // Foresight swap space (STRATA_FS_SLOTS, or auto-sized compact async layer l+1 DMA ring under STRATA_KQP_SPILL=1)
         std::unique_ptr<strata::core::ForesightSwap> fs_swap;
         {
@@ -37410,6 +37446,7 @@ int main(int argc, char** argv) {
         if (adapt_fetch_dma() && o.pcie_mode == "auto") o.pcie_mode = "dma";
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
+        if (o.franken_primary_timing) drive.d.plan->primary_hit_ns = &primary_hit_ns;
         {
             const int64_t total_pairs_cli = g.n_layers * g.n_expert;
             int64_t live_slots_cli = xcache.slots();
@@ -38811,6 +38848,8 @@ int main(int argc, char** argv) {
                         (unsigned long long) franken_ctrl.miss_promotes(),
                         (unsigned long long) franken_ctrl.move_cost_rejected(),
                         franken_ctrl.cpu_model().a, franken_ctrl.cpu_model().b);
+            if (o.franken_primary_timing)
+                std::printf("%-24s %.4f ms per layer\n", "franken primary hits", franken_ctrl.primary_ms());
         }
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
