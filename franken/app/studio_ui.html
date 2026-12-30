@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FrankenStrata Studio — Multi-Pool Hardware &amp; Model Launcher</title>
+<title>FrankenStrata Studio â€” Multi-Pool Hardware &amp; Model Launcher</title>
 <style>
 :root{
   --bg:#0d1117;--panel:#161b22;--card:#1c2128;--border:#30363d;--fg:#e6edf3;
@@ -80,7 +80,7 @@ pre{background:#0b0f14;border:1px solid var(--border);border-radius:8px;padding:
 <div class="wrap">
   <header>
     <div>
-      <h1>FrankenStrata Studio <span id="osBadge" class="pill blue">detecting…</span></h1>
+      <h1>FrankenStrata Studio <span id="osBadge" class="pill blue">detectingâ€¦</span></h1>
       <div class="sub">Build hardware pools, choose models, and set a RAM safety budget.</div>
     </div>
     <div class="row">
@@ -121,7 +121,7 @@ pre{background:#0b0f14;border:1px solid var(--border);border-radius:8px;padding:
         <div id="ramLimitMark" class="ram-bar-limit" style="left:75%"></div>
       </div>
       <div class="row" style="justify-content:space-between;font-size:12px">
-        <span id="ramText">Loading…</span>
+        <span id="ramText">Loadingâ€¦</span>
         <span id="ramReclaimed" class="sub"></span>
       </div>
       <div class="slider-row">
@@ -183,7 +183,7 @@ pre{background:#0b0f14;border:1px solid var(--border);border-radius:8px;padding:
 <div id="foldersModal" class="modal-bg" onclick="if(event.target===this)closeModals()">
   <div class="modal">
     <h2 style="margin-top:0">Model Folders, Engine Folders &amp; Runtime Libraries</h2>
-    <p class="sub">One folder path per line. No paths are hardcoded in the repo — these are saved locally to your user config.</p>
+    <p class="sub">One folder path per line. No paths are hardcoded in the repo â€” these are saved locally to your user config.</p>
     <label style="display:block;font-weight:600;margin:10px 0 4px">Extra Model Directories</label>
     <textarea id="txtModelDirs" rows="3" style="width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:8px"></textarea>
     <label style="display:block;font-weight:600;margin:10px 0 4px">Extra Engine / Build Directories</label>
@@ -267,9 +267,9 @@ function renderHeaderAndRam(){
   bar.style.width = Math.min(100, usedPct).toFixed(1) + '%';
   bar.className = 'ram-bar-used' + (usedPct >= limPct ? ' hot' : usedPct >= limPct - 10 ? ' warn' : '');
 
-  const wsTxt = rg && rg.managed_ws_gib != null ? ` • Engines WS: ${rg.managed_ws_gib} GiB` : '';
+  const wsTxt = rg && rg.managed_ws_gib != null ? ` â€¢ Engines WS: ${rg.managed_ws_gib} GiB` : '';
   document.getElementById('ramText').textContent =
-    `Used ${used} / ${tot} GiB (${usedPct}%) • Safety budget: ${limGib} GiB (${keepGib} GiB headroom)${wsTxt}`;
+    `Used ${used} / ${tot} GiB (${usedPct}%) â€¢ Safety budget: ${limGib} GiB (${keepGib} GiB headroom)${wsTxt}`;
   document.getElementById('ramReclaimed').textContent =
     rg && rg.trims_performed > 0 ? `Trims: ${rg.trims_performed} (reclaimed ${rg.total_reclaimed_gib} GiB)` : '';
   document.getElementById('ramModePill').textContent = rg?.safety_stop_reason ? 'Stopped: RAM budget' : (rg?.safety_stop_enabled ? 'RAM cutoff active' : 'Not running');
@@ -285,7 +285,7 @@ function renderHardware(){
   } else {
     el.innerHTML = gpus.map(g => {
       const vc = g.vendor==='hip'?'red':g.vendor==='sycl'?'blue':g.vendor==='cuda'?'green':'purple';
-      const simBtn = g.simulated ? `<button class="btn sm danger" style="padding:1px 6px" onclick="removeSimGpu('${esc(g.id)}')">×</button>` : '';
+      const simBtn = g.simulated ? `<button class="btn sm danger" style="padding:1px 6px" onclick="removeSimGpu('${esc(g.id)}')">Ã—</button>` : '';
       return `<div class="gpu-chip">
         <span class="pill ${vc}">${esc(g.vendor.toUpperCase())}:${g.index}</span>
         <span><strong>${esc(g.name)}</strong> (${g.vram_gib} GiB)${g.simulated?' <em>[sim]</em>':''}</span>
@@ -295,7 +295,7 @@ function renderHardware(){
   }
   const nDl = Object.keys(STATE.local_models || {}).length;
   document.getElementById('hwNote').textContent =
-    `CPU: ${STATE.cpu_count} threads • ${nDl} of ${(STATE.catalog||[]).length} Strata catalog models downloaded locally`;
+    `CPU: ${STATE.cpu_count} threads â€¢ ${nDl} of ${(STATE.catalog||[]).length} Strata catalog models downloaded locally`;
 }
 
 function renderLive(){
@@ -305,7 +305,7 @@ function renderLive(){
   const btnS = document.getElementById('btnStop');
   btnS.disabled = !sess.running;
   btnL.disabled = sess.starting;
-  btnL.textContent = sess.starting ? 'Loading Models…' : (sess.running ? 'Relaunch Pools' : 'Launch All Pools');
+  btnL.textContent = sess.starting ? 'Loading Modelsâ€¦' : (sess.running ? 'Relaunch Pools' : 'Launch All Pools');
 
   if(sess.router_status?.ram_governor?.safety_stop_reason) showBanner(sess.router_status.ram_governor.safety_stop_reason, 'err');
   else if(sess.last_error) showBanner(sess.last_error, 'err');
@@ -318,11 +318,11 @@ function renderLive(){
   }
   sec.style.display = 'block';
   document.getElementById('dashLink').href = sess.router_url + '/';
-  document.getElementById('apiHint').textContent = `OpenAI: ${sess.router_url}/v1 • Anthropic: ${sess.router_url}`;
+  document.getElementById('apiHint').textContent = `OpenAI: ${sess.router_url}/v1 â€¢ Anthropic: ${sess.router_url}`;
   const rs = sess.router_status;
   if(!rs){
-    document.getElementById('liveCards').innerHTML = '<div class="sub">Starting models and warming VRAM caches… (first start can take 1–3 minutes)</div>';
-    document.getElementById('footerStatus').textContent = 'Loading models into GPUs…';
+    document.getElementById('liveCards').innerHTML = '<div class="sub">Starting models and warming VRAM cachesâ€¦ (first start can take 1â€“3 minutes)</div>';
+    document.getElementById('footerStatus').textContent = 'Loading models into GPUsâ€¦';
     return;
   }
   document.getElementById('footerStatus').textContent =
@@ -335,7 +335,7 @@ function renderLive(){
         <strong>${esc(m.name)}</strong>
         <span class="pill ${cls}">${esc(m.state)}</span>
       </div>
-      <div class="sub" style="margin:4px 0 8px">GPUs: ${esc((m.gpus||[]).join(', '))}${m.last_error ? ' • ' + esc(m.last_error) : ''}</div>
+      <div class="sub" style="margin:4px 0 8px">GPUs: ${esc((m.gpus||[]).join(', '))}${m.last_error ? ' â€¢ ' + esc(m.last_error) : ''}</div>
       <div class="row">${chat}</div>
     </div>`;
   }).join('');
@@ -346,7 +346,7 @@ function renderInstallJob(){
   const sec = document.getElementById('installSection');
   if(!job.model_key) return;
   sec.style.display = 'block';
-  const st = job.running ? 'Running…' : (job.rc === 0 ? 'Completed' : `Exited (${job.rc})`);
+  const st = job.running ? 'Runningâ€¦' : (job.rc === 0 ? 'Completed' : `Exited (${job.rc})`);
   document.getElementById('installTitle').textContent = `Strata Install: ${job.model_key} (${st})`;
   const pre = document.getElementById('installLog');
   pre.textContent = job.log || '';
@@ -358,7 +358,7 @@ function renderProfileJob(){
   const sec = document.getElementById('profileSection');
   if(!job.pool_id) return;
   sec.style.display = 'block';
-  const st = job.running ? 'Running…' : (job.rc === 0 ? 'Completed' : `Exited (${job.rc})`);
+  const st = job.running ? 'Runningâ€¦' : (job.rc === 0 ? 'Completed' : `Exited (${job.rc})`);
   document.getElementById('profileTitle').textContent = `Cost-Model Profiler (${job.pool_id}): ${st}`;
   const pre = document.getElementById('profileLog');
   pre.textContent = job.log || '';
@@ -399,7 +399,7 @@ function renderPoolsGrid(){
 
     const assignedObjs = gpus.filter(g => assigned.has(g.id));
     const primaryOpts = assignedObjs.map(g =>
-      `<option value="${esc(g.id)}" ${p.primary_gpu===g.id?'selected':''}>${esc(g.id)} — ${esc(g.name)}</option>`
+      `<option value="${esc(g.id)}" ${p.primary_gpu===g.id?'selected':''}>${esc(g.id)} â€” ${esc(g.name)}</option>`
     ).join('');
 
     const famTabs = FAMILIES.map(([fid, label]) =>
@@ -440,7 +440,7 @@ function renderPoolsGrid(){
       return `<div class="model-row ${isSel?'selected':''} ${ev.fits?'':'disabled'}" onclick="selectModel(${idx},'${esc(m.key)}')">
         <input type="radio" name="model_${idx}" ${isSel?'checked':''} onchange="selectModel(${idx},'${esc(m.key)}')">
         <div>
-          <div class="m-title">${esc(m.family_title)} — ${esc(m.variant)} <span class="sub">(${esc(m.provider)})</span></div>
+          <div class="m-title">${esc(m.family_title)} â€” ${esc(m.variant)} <span class="sub">(${esc(m.provider)})</span></div>
           <div class="m-meta">${esc(ev.reason || m.about)}</div>
         </div>
         <div class="row" style="justify-content:flex-end">
@@ -457,14 +457,15 @@ function renderPoolsGrid(){
     const fmtCtx = c => c >= 1048576 ? (c / 1048576) + 'M' : (c / 1024) + 'K';
     const curCtx = ctxOpts.includes(p.context) ? p.context : (selCat ? selCat.default_context : 32768);
     const isPooled = assignedObjs.length > 1 || !!p.include_cpu;
+    const onlineProfile = pe.models[p.model_key]?.online_profile;
     const profSummary = (STATE.profiles || {})[pid];
     const profRunning = STATE.profile_job && STATE.profile_job.running && STATE.profile_job.pool_id === pid;
     const profBadge = profRunning
-      ? '<span class="pill blue">Profiling…</span>'
+      ? '<span class="pill blue">Profilingâ€¦</span>'
       : profSummary
-        ? `<span class="pill green" title="${esc(profSummary.timestamp_utc || '')} — ${esc(profSummary.path)}">Saved profile (${profSummary.gpu_count} agent${profSummary.gpu_count===1?'':'s'})</span>`
+        ? `<span class="pill green" title="${esc(profSummary.timestamp_utc || '')} â€” ${esc(profSummary.path)}">Saved profile (${profSummary.gpu_count} agent${profSummary.gpu_count===1?'':'s'})</span>`
         : p.optimize_cost_model
-          ? '<span class="pill blue">Auto-saves online learning on stop</span>'
+          ? (onlineProfile ? '<span class="pill blue">Saves on stop</span>' : '<span class="pill blue">No saved profile yet</span>')
           : '';
 
     return `<div class="pool-card">
@@ -504,18 +505,18 @@ function renderPoolsGrid(){
       </div>
 
       <div class="field-row" style="padding:6px 9px;background:var(--bg);border:1px solid var(--border);border-radius:7px">
-        <label title="Saves online-learned CPU/GPU latency curves to hw-profile.json on shutdown and reloads them next launch (works for every pooled engine including Hy4); optionally pre-calibrate with franken-profile">
+        <label title="Use a separate profile for this model and pool. Engines that support saving will update it at shutdown.">
           <input type="checkbox" ${p.optimize_cost_model?'checked':''} onchange="setPoolField(${idx},'optimize_cost_model',this.checked)">
-          Persist &amp; optimize cost model (<code>--franken-profile</code>)
+          Use model profile (<code>--franken-profile</code>)
         </label>
-        <button class="btn sm" ${profRunning?'disabled':''} onclick="runPoolProfiler('${esc(pid)}')" title="${isPooled?'Optional offline pre-calibration via franken-profile binary':'Applies when pooling 2+ GPUs or CPU worker'}">${profSummary?'Re-profile':'Run Profiler'}</button>
+        <button class="btn sm" ${onlineProfile?'hidden':''} ${profRunning?'disabled':''} onclick="runPoolProfiler('${esc(pid)}')" title="${isPooled?'Optional offline pre-calibration via franken-profile binary':'Applies when pooling 2+ GPUs or CPU worker'}">${profSummary?'Re-profile':'Run Profiler'}</button>
         ${profBadge}
         ${!isPooled && p.optimize_cost_model ? '<span class="sub">(applies when pooling 2+ devices)</span>' : ''}
       </div>
 
       <div class="row" style="justify-content:space-between">
         <div class="fam-tabs">${famTabs}</div>
-        <input type="text" placeholder="Search models…" value="${esc(flt.search)}" style="width:165px" oninput="setFilter('${esc(pid)}','search',this.value)">
+        <input type="text" placeholder="Search modelsâ€¦" value="${esc(flt.search)}" style="width:165px" oninput="setFilter('${esc(pid)}','search',this.value)">
       </div>
       <div class="field-row">
         <label><input type="checkbox" ${flt.fitsOnly?'checked':''} onchange="setFilter('${esc(pid)}','fitsOnly',this.checked)"> Fits this pool</label>
@@ -696,14 +697,14 @@ async function removeSimGpu(gid){
 }
 
 async function launchPools(){
-  showBanner('Compiling pool configs and launching models…', 'ok');
+  showBanner('Compiling pool configs and launching modelsâ€¦', 'ok');
   try{
     const res = await api('/api/launch', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify(STATE.settings),
     });
     if(res.warnings && res.warnings.length) showBanner(res.warnings.join(' | '), 'warn');
-    else showBanner('Launching pools… Chat links will appear below as each pool becomes ready.', 'ok');
+    else showBanner('Launching poolsâ€¦ Chat links will appear below as each pool becomes ready.', 'ok');
     await loadState(false);
   }catch(err){
     showBanner(err.message, 'err');
@@ -742,7 +743,7 @@ async function runPoolProfiler(poolId){
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({pool_id: poolId}),
     });
-    showBanner(`Started franken-profile for ${poolId}…`, 'ok');
+    showBanner(`Started franken-profile for ${poolId}â€¦`, 'ok');
     await loadState(false);
   }catch(err){
     showBanner(err.message, 'err');

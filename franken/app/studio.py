@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FrankenStrata Studio — Cross-OS flexible multi-pool launcher, model selector, and RAM governor UI.
+"""FrankenStrata Studio â€” Cross-OS flexible multi-pool launcher, model selector, and RAM governor UI.
 
 Works on Windows, Linux (Ubuntu/Debian/Arch/Fedora), and macOS (Apple Silicon) using
 Python's standard library only (zero Node/Electron/Tkinter dependency):
@@ -58,6 +58,8 @@ from franken.app.pool_planner import (
 from franken.launcher.franken_launch import (
     AgentLaunchSpec,
     AgentSupervisor,
+    SINGLE_FILE_ENGINES,
+    agent_binary_name,
     _is_windows,
     discover_gpus,
     resolve_binary,
@@ -389,25 +391,24 @@ class StudioController:
                 workers = [str(gpu_map[wid]["vendor"]).lower() for wid in fr.worker_gpu_ids]
                 workers = [v for v in workers if v in m.pool_worker_backends]
                 cpu_worker = bool(include_cpu and "cpu" in m.pool_worker_backends and fam_eng.get("agent-cpu"))
-                mixed_flash = m.engine == "flash-next" and m.format == "gguf" and (bool(workers) or cpu_worker)
-                has_primary_eng = bool(p_v and fam_eng.get(f"mixed-{p_v}" if mixed_flash else p_v))
+                mixed = bool(workers) or cpu_worker
+                has_primary_eng = bool(p_v and fam_eng.get(f"mixed-{p_v}" if mixed else p_v))
                 missing_workers = [v for v in workers if not fam_eng.get(f"agent-{v}")]
                 blocked = ""
                 if not fr.fits:
                     blocked = fr.tier
                 elif any(g.get("simulated") for g in g_objs):
                     blocked = "Simulated GPU"
-                elif mixed_flash and missing_workers:
+                elif mixed and missing_workers:
                     blocked = f"Needs {'/'.join(missing_workers).upper()} worker"
-                elif mixed_flash and not has_primary_eng:
-                    blocked = f"Needs {p_v.upper()} Flash-Next engine with worker support"
+                elif mixed and not has_primary_eng:
+                    blocked = f"Needs {p_v.upper()} {m.engine} engine with worker support"
                 elif not has_primary_eng:
                     blocked = f"Needs {p_v.upper()} {m.engine} engine"
-                elif missing_workers:
-                    blocked = f"Needs {'/'.join(missing_workers).upper()} worker"
                 elif m.engram_required and not (local or {}).get("sidecars", {}).get("engram"):
                     blocked = "Needs Engram"
-                elif (m.engine == "flash-next" and (p_v == "sycl" or mixed_flash)
+                elif (m.format == "gguf" and m.engine not in SINGLE_FILE_ENGINES
+                      and (mixed or (m.engine == "flash-next" and p_v == "sycl"))
                       and not (local or {}).get("sidecars", {}).get("pack")):
                     blocked = "Needs prepared pack"
                 fits_map[m.key] = {
@@ -416,7 +417,8 @@ class StudioController:
                     "local_path": local.get("path") if local else None,
                     "has_primary_engine": has_primary_eng,
                     "missing_worker_engines": missing_workers,
-                    "can_share_hot_experts": bool(mixed_flash and len(workers) == 1 and not cpu_worker
+                    "online_profile": m.engine in SINGLE_FILE_ENGINES,
+                    "can_share_hot_experts": bool(mixed and len(workers) == 1 and not cpu_worker
                                                  and not missing_workers and fam_eng.get(f"hot-stride-{p_v}")),
                     "blocked": blocked,
                     "ready_to_launch": bool(fr.fits and local and local.get("downloaded") and not blocked),
@@ -664,8 +666,7 @@ class StudioController:
                 wv = str(w["vendor"]).lower()
                 w_bin = fam_eng.get(f"agent-{wv}")
                 if not w_bin:
-                    family = "" if model.engine == "flash-next" else f"{model.engine}-"
-                    raise ValueError(f"Missing franken-agent-{family}{wv} binary for worker {w['id']}.")
+                    raise ValueError(f"Missing {agent_binary_name(model.engine, wv)} binary for worker {w['id']}.")
                 probe_specs.append(AgentLaunchSpec(
                     vendor=wv, device_index=int(w.get("index", 0)),
                     shm_name=f"franken_prof_{os.getpid()}_{idx}",
@@ -681,11 +682,13 @@ class StudioController:
                         binary=Path(cpu_bin),
                     ))
 
-            out_path = pool_profile_path(self.config_dir, str(pool_id), model.key)
+            if model.engine in SINGLE_FILE_ENGINES:
+                raise ValueError("The offline profiler needs a prepared pack. Enable online learning for this model.")
+            out_path = Path(pool["profile_path"]) if pool.get("profile_path") else pool_profile_path(self.config_dir, str(pool_id), model.key)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             model_path = Path(local["path"])
             pack_arg = str(model_path.parent)
-            if model.engine == "flash-next" and model.format == "gguf":
+            if model.format == "gguf":
                 pack_arg = (local.get("sidecars") or {}).get("pack")
                 if not pack_arg:
                     raise ValueError(f"Prepare the Strata pack for {model.key} before profiling.")
@@ -733,7 +736,7 @@ class StudioController:
                     if probe_specs:
                         sup = AgentSupervisor(
                             probe_specs,
-                            pack_dir=str(model_path) if model.engine == "hy4" else pack_arg,
+                            pack_dir=pack_arg,
                             native_gguf=str(model_path),
                             engine=model.engine,
                             repo_root=self.repo_root,
