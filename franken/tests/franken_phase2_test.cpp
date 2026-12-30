@@ -348,8 +348,23 @@ void test_promote_demote_resync_over_shm() {
     int32_t ids[4] = {0, 4, 2, 3};
     int32_t kind[4] = {3, 3, -1, -1};
     std::vector<int32_t> salvaged;
+    fi::ShmSegment observer;
+    assert(observer.attach(shm_name, err));
+    assert(tier.feature_flags() & fw::kCapCompletionTime);
+    const uint64_t before = fi::now_ns();
     assert(tier.launch(0, x.data(), ids, 1, 4, kind));
+    const auto seq = observer.control()->doorbell_seq.value.load(std::memory_order_acquire);
+    const auto* slot = observer.descriptor(seq);
+    while (slot->state.load(std::memory_order_acquire) != uint32_t(fw::SlotState::Done)) {
+        assert(fi::now_ns() - before < 2000000000ull);
+        fi::sleep_us(100);
+    }
+    const auto done = observer.control()->completed_ns;
+    assert(done >= before && done <= fi::now_ns());
+    fi::sleep_us(10000);  // primary is busy after the worker has already finished
     assert(tier.finish(out.data(), salvaged));
+    assert(tier.last_round_ms() <= double(done - before) / 1e6 + tier.ms_copy() + 0.001);
+    observer.close();
     assert(salvaged.empty());
     // Entry 0 = expert 0 -> 2.0 * (0 + 1) = 2.0; Entry 1 = expert 4 -> 2.0 * (4 + 1) = 10.0.
     assert(std::fabs(out[0] - 2.0f) < 1e-6f);
@@ -490,6 +505,50 @@ void test_online_cost_model_gating() {
     }
     assert(ctrl.should_dispatch_agent(0, 1, 0));
     std::printf("[PASS] test_online_cost_model_gating\n");
+}
+
+void test_dispatch_costs() {
+    fc::TierController ctrl;
+    ctrl.init(48, 512, {nullptr});
+    constexpr uint64_t mb = 1000000;
+    assert(ctrl.dispatch_count(0, 8, 0, 0, 0, mb) == 8);  // warmup
+    auto unseeded = ctrl;
+    for (int i = 0; i < 10; ++i) unseeded.observe_agent(0, 2, 0.5);
+    assert(unseeded.dispatch_count(0, 2, 0, 0, 0, mb) == 1);  // sample CPU
+    assert(unseeded.dispatch_count(0, 2, 1, 0, 0, mb) == 2);  // already sampling
+    for (int i = 0; i < 32; ++i) {
+        const int n = 1 + i % 8;
+        ctrl.observe_cpu(n, n);
+        ctrl.observe_agent(0, n, 0.2 + 2.0 * n);
+    }
+    // 2 remote + 6 local finishes in 6 ms. 3 remote would take 6.2 ms.
+    assert(ctrl.dispatch_count(0, 8, 0, 0, 0, mb) == 2);
+    auto serial = ctrl;
+    assert(serial.dispatch_count(0, 8, 0, 0, 0, mb, true) == 0);
+    assert(ctrl.dispatch_count(0, 1, 0, 0, 0, mb) == 0);
+    ctrl.observe_read(mb, 5.0);
+    assert(ctrl.dispatch_count(0, 1, 0, 1, 0, mb) == 1);
+    assert(ctrl.dispatch_count(0, 1, 0, 1, 0, mb / 10) == 0);
+    assert(ctrl.dispatch_count(0, 8, 0, 8, 0, mb) == 6);
+    assert(ctrl.dispatch_count(0, 8, 0, 0, 0, mb) == 2);  // warm work unaffected
+    assert(ctrl.dispatch_count(0, 1, 1, 0, 1, mb) == 1);  // concurrent disk miss hides IPC
+    auto probe = ctrl;
+    for (int i = 0; i < 15; ++i) assert(probe.dispatch_count(0, 1, 0, 0, 0, mb) == 0);
+    assert(probe.dispatch_count(0, 1, 0, 0, 0, mb) == 1);  // periodic exploration
+    assert(probe.dispatch_count(0, 1, 0, 0, 0, mb) == 0);
+    auto overlap = ctrl;
+    overlap.observe_primary(9.0);
+    assert(overlap.dispatch_count(0, 8, 0, 0, 0, mb) == 0);  // tie
+    for (int i = 0; i < 400; ++i) {
+        const int n = 1 + i % 8;
+        ctrl.observe_agent(0, n, 0.2 + 0.6 * n);
+    }
+    assert(ctrl.dispatch_count(0, 8, 0, 0, 0, mb) == 5);  // faster link
+    ctrl.set_cost_model_enabled(false);
+    assert(ctrl.dispatch_count(0, 8, 0, 0, 0, mb) == 8);
+    ctrl.init(48, 512, {nullptr});
+    assert(ctrl.read_ms_per_mb() == 0.0);
+    std::printf("[PASS] test_dispatch_costs\n");
 }
 
 void test_cost_model_cold_start_spike_resilience() {
@@ -672,6 +731,36 @@ void test_elastic_kv_eviction_cascade() {
     assert(std::fabs(out[1 * g.n_embd] - 2.0f) < 1e-6f);
     assert(std::fabs(out[2 * g.n_embd] - 3.0f) < 1e-6f);
 
+    auto& ctrl = adapter.controller();
+    ctrl.init(1, 8, adapter.raw_agents());
+    for (int i = 0; i < 32; ++i) {
+        const int n = 1 + i % 4;
+        ctrl.observe_cpu(n, n);
+        ctrl.observe_agent(0, n, 1.5 * n);
+    }
+    int32_t repeated[] = {0, 1, 0, 2};
+    int32_t mixed[] = {3, 3, 3, 3};
+    assert(adapter.dispatch_layer(0, x.data(), repeated, 1, 4, mixed) == 2);
+    assert(mixed[0] == 3 && mixed[1] == -1 && mixed[2] == 3 && mixed[3] == -1);
+    assert(adapter.finish_and_salvage(out.data(), salvaged));
+    assert(out[2 * g.n_embd] == 1.0f);
+    int32_t single[] = {0, 3, 2, -2};
+    assert(adapter.dispatch_layer(0, x.data(), repeated, 1, 4, single, false, true) == 0);
+    assert(single[0] == 0 && single[1] == -1 && single[2] == 2 && single[3] == -2);
+    assert(ctrl.gated_entries() == 3);
+    int32_t owner[] = {0, 0, 0, 0};
+    const uint8_t cold[] = {0, 1, 0, 0};
+    std::fill_n(mixed, 4, 3);
+    const auto result = fc::dispatch_workers(&ctrl, adapter.raw_agents(), 0, x.data(), repeated,
+                                             1, 4, mixed, owner, false, false, cold, 1000000);
+    assert(result.launched == 1 && mixed[1] == 3 && result.cpu_cold == 0);
+    assert(adapter.finish_and_salvage(out.data(), salvaged));
+    std::fill_n(mixed, 4, 3);
+    const auto failed = fc::dispatch_workers(nullptr, {nullptr}, 0, x.data(), repeated,
+                                             1, 4, mixed, owner, false, false, cold, 1000000);
+    assert(failed.launched == 0 && failed.cpu_cold == 1);
+    for (int route : mixed) assert(route == -1);
+
     adapter.close();
 #if !defined(_WIN32)
     int status = 0;
@@ -794,6 +883,7 @@ int main() {
     test_cascade_swap_planner();
     test_primary_fill_order();
     test_online_cost_model_gating();
+    test_dispatch_costs();
     test_cost_model_cold_start_spike_resilience();
     test_elastic_kv_eviction_cascade();
     test_online_cost_model_persistence_roundtrip();

@@ -131,7 +131,6 @@ public:
         }
         agents_.clear();
         raw_agents_.clear();
-        launched_agents_.clear();
         profile_path_.clear();
         loaded_profile_ = profiler::HwProfile{};
         avg_blob_bytes_ = 0;
@@ -158,10 +157,7 @@ public:
     bool holds_any(int64_t layer, int32_t expert) const { return owner_of(layer, expert) >= 0; }
 
     // Partition & launch kind == 3 entries across alive agents for one layer window.
-    // On entry: `kind[i]` should be 3 for entries owned by an agent (or caller may leave
-    // non-primary entries as -1 and let `assign_and_dispatch` mark owned ones as 3).
-    // If the cost model gates an agent for this layer, its entries in `kind[]` are
-    // flipped back to -1 so the caller's CPU fallback absorbs them cleanly.
+    // Resolve both preassigned rows and CPU misses. Unsent rows stay on CPU (-1).
     // Returns the total number of entries launched to agents.
     int32_t dispatch_layer(int64_t layer,
                            const float* x,
@@ -169,92 +165,18 @@ public:
                            int64_t n_tok,
                            int64_t k,
                            int32_t* kind,
-                           bool allow_q8_1 = false) {
-        launched_agents_.clear();
+                           bool allow_q8_1 = false,
+                           bool serial_fallback = false) {
         const int64_t n = n_tok * k;
-        if (agents_.empty() || n <= 0) return 0;
-
+        if (n <= 0) return 0;
         owner_buf_.assign(size_t(n), -1);
-        int32_t n_cpu_distinct = 0;
-        seen_cpu_.clear();
         for (int64_t i = 0; i < n; ++i) {
-            if (kind[i] == -1) {
-                const int32_t ow = owner_of(layer, ids[i]);
-                if (ow >= 0) {
-                    owner_buf_[size_t(i)] = ow;
-                    kind[i] = 3;
-                } else if (std::find(seen_cpu_.begin(), seen_cpu_.end(), ids[i]) == seen_cpu_.end()) {
-                    seen_cpu_.push_back(ids[i]);
-                    ++n_cpu_distinct;
-                }
-            } else if (kind[i] == 3) {
-                const int32_t ow = owner_of(layer, ids[i]);
-                if (ow >= 0) {
-                    owner_buf_[size_t(i)] = ow;
-                } else {
-                    kind[i] = -1;
-                    if (std::find(seen_cpu_.begin(), seen_cpu_.end(), ids[i]) == seen_cpu_.end()) {
-                        seen_cpu_.push_back(ids[i]);
-                        ++n_cpu_distinct;
-                    }
-                }
-            }
+            if (kind[i] != -1 && kind[i] != 3) continue;
+            owner_buf_[i] = owner_of(layer, ids[i]);
+            kind[i] = owner_buf_[i] >= 0 ? 3 : -1;
         }
-
-        int32_t total_launched = 0;
-        fkind_buf_.resize(size_t(n));
-        for (size_t a = 0; a < raw_agents_.size(); ++a) {
-            AgentTier* ag = raw_agents_[a];
-            if (ag == nullptr || !ag->can_dispatch(n_tok, k)) {
-                for (int64_t i = 0; i < n; ++i) {
-                    if (owner_buf_[size_t(i)] == int32_t(a)) {
-                        owner_buf_[size_t(i)] = -1;
-                        kind[i] = -1;
-                    }
-                }
-                continue;
-            }
-            int32_t n_ent = 0;
-            seen_ag_.clear();
-            for (int64_t i = 0; i < n; ++i) {
-                if (owner_buf_[size_t(i)] == int32_t(a)) {
-                    fkind_buf_[size_t(i)] = 3;
-                    ++n_ent;
-                    if (std::find(seen_ag_.begin(), seen_ag_.end(), ids[i]) == seen_ag_.end()) {
-                        seen_ag_.push_back(ids[i]);
-                    }
-                } else {
-                    fkind_buf_[size_t(i)] = -1;
-                }
-            }
-            if (n_ent == 0) continue;
-
-            const int32_t n_dist = int32_t(seen_ag_.size());
-            if (!controller_.should_dispatch_agent(a, n_dist, n_cpu_distinct, n_ent)) {
-                for (int64_t i = 0; i < n; ++i) {
-                    if (owner_buf_[size_t(i)] == int32_t(a)) {
-                        owner_buf_[size_t(i)] = -1;
-                        kind[i] = -1;
-                    }
-                }
-                n_cpu_distinct += n_dist;
-                continue;
-            }
-
-            if (ag->launch(layer, x, ids, n_tok, k, fkind_buf_.data(), allow_q8_1)) {
-                launched_agents_.push_back(a);
-                total_launched += n_ent;
-            } else {
-                for (int64_t i = 0; i < n; ++i) {
-                    if (owner_buf_[size_t(i)] == int32_t(a)) {
-                        owner_buf_[size_t(i)] = -1;
-                        kind[i] = -1;
-                    }
-                }
-                n_cpu_distinct += n_dist;
-            }
-        }
-        return total_launched;
+        return control::dispatch_workers(&controller_, raw_agents_, layer, x, ids, n_tok, k,
+                                         kind, owner_buf_.data(), allow_q8_1, serial_fallback).launched;
     }
 
     // Waits on every launched agent, copies completed rows into `out_rows`, updates the
@@ -262,7 +184,7 @@ public:
     // Returns true iff every launched agent finished cleanly with zero salvages.
     bool finish_and_salvage(float* out_rows, std::vector<int32_t>& salvaged_entries) {
         bool all_ok = true;
-        for (size_t a : launched_agents_) {
+        for (size_t a = 0; a < raw_agents_.size(); ++a) {
             AgentTier* ag = raw_agents_[a];
             if (ag == nullptr || !ag->launched()) continue;
             if (ag->finish(out_rows, salvaged_entries)) {
@@ -271,7 +193,6 @@ public:
                 all_ok = false;
             }
         }
-        launched_agents_.clear();
         return all_ok;
     }
 
@@ -303,11 +224,7 @@ private:
     std::string profile_path_;
     profiler::HwProfile loaded_profile_;
     uint64_t avg_blob_bytes_ = 0;
-    std::vector<size_t> launched_agents_;
     std::vector<int32_t> owner_buf_;
-    std::vector<int32_t> fkind_buf_;
-    std::vector<int32_t> seen_cpu_;
-    std::vector<int32_t> seen_ag_;
 };
 
 }  // namespace primary

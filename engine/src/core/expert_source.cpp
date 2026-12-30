@@ -2518,6 +2518,16 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
     return ok ? dst : nullptr;
 }
 
+bool FileExpertSource::needs_stage_read(int64_t layer, int64_t expert) {
+    if (!staged() || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    const int64_t key = layer * n_expert_ + expert;
+    if (complement_ready_ && resident_blob(size_t(key))) return false;
+    if (!override_.empty() && override_[key]) return false;
+    std::lock_guard<std::mutex> lk(stage_mu_);
+    const auto it = stage_of_.find(key);
+    return it == stage_of_.end() || stage_busy_[it->second];
+}
+
 void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n) {
     if (!staged() || n <= 0 || layer < 0 || layer >= n_layers_) return;
     if (io_fill_ && io_pf_ && direct_.empty()) {   // hand the layer's uncached blobs to the workers and go on: the kernels
@@ -5849,6 +5859,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     int32_t franken_owner[32];
     const bool use_franken = !d.franken_agents.empty() && k <= 32;
     if (use_franken) {
+        int32_t routes[32]{};
         for (int64_t i = 0; i < k; ++i) franken_owner[i] = -1;
         for (int64_t i = 0; i < k; ++i) {
             const int64_t e = ids[i];
@@ -5860,28 +5871,21 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             bool remote_owns = false;
             for (int r = 0; r < d.remote_count; ++r) remote_owns |= d.remote[r]->owns(i);
             if (remote_owns) continue;
+            routes[i] = -1;
             for (size_t a = 0; a < d.franken_agents.size(); ++a) {
                 auto* ag = d.franken_agents[a];
                 if (ag != nullptr && ag->can_dispatch(1, k) && ag->holds(d.layers, (int32_t) e)) {
+                    routes[i] = 3;
                     franken_owner[i] = (int32_t) a;
                     break;
                 }
             }
         }
-        int32_t fkind[32];
-        for (size_t a = 0; a < d.franken_agents.size(); ++a) {
-            auto* ag = d.franken_agents[a];
-            if (ag == nullptr) continue;
-            bool any_for_a = false;
-            for (int64_t i = 0; i < k; ++i) {
-                if (franken_owner[i] == (int32_t) a) { fkind[i] = 3; any_for_a = true; }
-                else fkind[i] = -1;
-            }
-            if (any_for_a && !ag->launch(d.layers, x_f, ids, 1, k, fkind)) {
-                for (int64_t i = 0; i < k; ++i)
-                    if (franken_owner[i] == (int32_t) a) franken_owner[i] = -1;
-            }
-        }
+        const auto batch = franken::control::dispatch_workers(d.franken_controller, d.franken_agents,
+            d.layers, x_f, ids, 1, k, routes, franken_owner, false);
+        d.franken_gated_entries += batch.gated;
+        for (int64_t i = 0; i < k; ++i)
+            if (routes[i] != 3) franken_owner[i] = -1;
     }
 
     for (int64_t i = 0; i < k; ++i) {
@@ -5944,8 +5948,12 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 
     // Plan v0.3 P4: rows of every expert across all threads (bitwise the same as `run`).
     if (njobs > 0) {
+        const auto start = use_franken ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (d.split_rows) d.pool->run_split(d.jobs.data(), (int) njobs);
         else d.pool->run(d.jobs.data(), (int) njobs);
+        if (use_franken && d.franken_controller)
+            d.franken_controller->observe_cpu(njobs, std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count());
     }
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
@@ -5956,8 +5964,10 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     }
     if (use_franken) {
         std::vector<int32_t> salvaged;
-        for (auto* ag : d.franken_agents) {
-            if (ag != nullptr && ag->launched()) (void) ag->finish(out, salvaged);
+        for (size_t a = 0; a < d.franken_agents.size(); ++a) {
+            auto* ag = d.franken_agents[a];
+            if (ag && ag->launched() && ag->finish(out, salvaged) && d.franken_controller)
+                d.franken_controller->observe_agent(a, ag->last_round_distinct(), ag->last_round_ms());
         }
         if (!salvaged.empty()) {
             if (!act_quantized) {
@@ -6381,71 +6391,31 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
     }
+    int32_t cpu_cold = 0;
+    uint64_t read_bytes_per_expert = 0;
     // FrankenStrata: ring agent doorbells right after GpuPlanSink publish so Primary VRAM + Agent(s) + CPU overlap.
     if (use_franken) {
         if (d.franken_controller && d.plan && d.plan->primary_hit_ns) {
             const uint64_t ns = d.plan->primary_hit_ns->exchange(0, std::memory_order_relaxed);
             if (ns) d.franken_controller->observe_primary(double(ns) / 1e6);
         }
-        int32_t fkind[kMaxWindowEntries];
-        const bool single_agent = d.franken_agents.size() == 1;
+        auto* ctrl = d.franken_controller;
+        auto* files = ctrl && ctrl->cost_model_enabled() ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
+        if (files) read_bytes_per_expert = files->blob_bytes(d.layers);
 #if defined(STRATA_HAVE_Q4S)
         const bool layer_q8_1_ok = native && !lay.sk && !lay.fmt[(size_t) d.layers].had_gu;
 #else
         const bool layer_q8_1_ok = native && !lay.fmt[(size_t) d.layers].had_gu;
 #endif
-        int32_t cur_cpu_distinct = 0;
-        for (int64_t i = 0; i < n; ++i) {
-            if (kind[i] != -1) continue;
-            bool seen = false;
-            for (int64_t j = 0; j < i; ++j)
-                if (kind[j] == -1 && ids[j] == ids[i]) { seen = true; break; }
-            if (!seen) ++cur_cpu_distinct;
+        uint8_t cold[kMaxWindowEntries];
+        if (files) {
+            for (int64_t i = 0; i < n; ++i)
+                cold[i] = (kind[i] == -1 || kind[i] == 3) && files->needs_stage_read(d.layers, ids[i]);
         }
-        for (size_t a = 0; a < d.franken_agents.size(); ++a) {
-            auto* ag = d.franken_agents[a];
-            if (ag == nullptr) continue;
-            int32_t n_for_a = 0, n_distinct_a = 0;
-            const int32_t* kptr = kind;
-            if (single_agent) {
-                for (int64_t i = 0; i < n; ++i) {
-                    if (franken_owner[i] != 0) continue;
-                    ++n_for_a;
-                    bool seen = false;
-                    for (int64_t j = 0; j < i; ++j)
-                        if (franken_owner[j] == 0 && ids[j] == ids[i]) { seen = true; break; }
-                    if (!seen) ++n_distinct_a;
-                }
-            } else {
-                for (int64_t i = 0; i < n; ++i) {
-                    if (franken_owner[i] == (int32_t) a) {
-                        fkind[i] = 3;
-                        ++n_for_a;
-                        bool seen = false;
-                        for (int64_t j = 0; j < i; ++j)
-                            if (franken_owner[j] == (int32_t) a && ids[j] == ids[i]) { seen = true; break; }
-                        if (!seen) ++n_distinct_a;
-                    } else {
-                        fkind[i] = (kind[i] == 3 ? -1 : kind[i]);
-                    }
-                }
-                kptr = fkind;
-            }
-            if (n_for_a == 0) continue;
-            // Phase 2/3 cost-model gating (keyed on distinct experts): keep tiny high-IPC batches on CPU when faster.
-            const bool gated = d.franken_controller != nullptr &&
-                               !d.franken_controller->should_dispatch_agent(a, n_distinct_a, cur_cpu_distinct, n_for_a);
-            if (gated || !ag->launch(d.layers, x_f, ids, n_tok, k, kptr, layer_q8_1_ok)) {
-                if (gated) d.franken_gated_entries += n_for_a;
-                cur_cpu_distinct += n_distinct_a;
-                for (int64_t i = 0; i < n; ++i) {
-                    if (franken_owner[i] == (int32_t) a) {
-                        franken_owner[i] = -1;
-                        kind[i] = -1;
-                    }
-                }
-            }
-        }
+        const auto batch = franken::control::dispatch_workers(ctrl, d.franken_agents, d.layers, x_f, ids,
+            n_tok, k, kind, franken_owner, layer_q8_1_ok, false, files ? cold : nullptr, read_bytes_per_expert);
+        d.franken_gated_entries += batch.gated;
+        cpu_cold = batch.cpu_cold;
     }
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
@@ -6716,6 +6686,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             npend == 0 ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c3).count()
                        : run_ms_extra;
         d.franken_controller->observe_cpu(njobs, cpu_ms);
+        if (cpu_cold > 0) {
+            // c2..c3 covers prefetch and job preparation. In overlapped mode
+            // remove CPU batches run inside this window to count only exposed I/O.
+            const double prep_ms = std::chrono::duration<double, std::milli>(c3 - c2).count();
+            d.franken_controller->observe_read(read_bytes_per_expert * cpu_cold,
+                                               std::max(0.0, prep_ms - run_ms_extra));
+        }
     }
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;

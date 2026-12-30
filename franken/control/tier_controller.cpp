@@ -386,6 +386,7 @@ void TierController::init(int32_t n_layers,
         }
     }
     primary_ms_ = 0.0;
+    read_ms_per_mb_ = 0.0;
     primary_samples_ = 0;
     gated_streak_.assign(agents.size(), 0u);
     gated_rounds_ = 0;
@@ -500,6 +501,112 @@ double TierController::agent_c_move_ms(size_t idx) const {
     return idx < seeded_c_move_ms_.size() ? seeded_c_move_ms_[idx] : 0.0;
 }
 
+void TierController::observe_read(uint64_t bytes, double exposed_ms) {
+    if (!bytes || !std::isfinite(exposed_ms) || exposed_ms < 0.0) return;
+    const double rate = exposed_ms * 1e6 / double(bytes);
+    read_ms_per_mb_ += (read_ms_per_mb_ > 0.0 ? 0.1 : 1.0) * (rate - read_ms_per_mb_);
+}
+
+int32_t TierController::dispatch_count(size_t idx, int32_t agent, int32_t cpu,
+                                       int32_t agent_cold, int32_t cpu_cold, uint64_t blob_bytes,
+                                       bool serial_fallback) {
+    if (agent <= 0 || !cost_model_enabled_ || idx >= agent_models_.size()) return agent;
+    const auto& worker = agent_models_[idx];
+    if (!worker.ready()) return agent;
+    // A fully resident worker can starve the host model of samples. Time one
+    // local expert per round until the host curve is ready.
+    if (!cpu_model_.ready()) return cpu ? agent : agent - 1;
+
+    // For a fixed count, sending cold experts first minimizes host I/O. Evaluate
+    // every feasible count, including no IPC and full dispatch. Reads hidden by
+    // the CPU pool have already been subtracted from the measured read cost.
+    const double read_ms = read_ms_per_mb_ * double(blob_bytes) / 1e6;
+    auto finish_ms = [&](int32_t sent) {
+        const int32_t reads = cpu_cold + std::max(0, agent_cold - sent);
+        const double host = cpu_model_.predict(cpu + agent - sent) + reads * read_ms;
+        // Some engines can only run fallback after receiving the worker rows.
+        if (serial_fallback)
+            return std::max(primary_ms_, worker.predict(sent) + (cpu + agent - sent) * cpu_model_.predict(1));
+        return std::max({primary_ms_, worker.predict(sent), host});
+    };
+    int32_t best = 0;
+    double fastest = finish_ms(0);
+    for (int32_t sent = 1; sent <= agent; ++sent) {
+        const double ms = finish_ms(sent);
+        if (ms < fastest) {
+            fastest = ms;
+            best = sent;
+        }
+    }
+    // Keep sampling a gated link so a transient slowdown does not lock it out.
+    if (best == 0 && ++gated_streak_[idx] < 16) return 0;
+    gated_streak_[idx] = 0;
+    return best ? best : agent;
+}
+
+DispatchResult dispatch_workers(TierController* ctrl, const std::vector<primary::AgentTier*>& agents,
+                                int64_t layer, const float* x, const int32_t* ids, int64_t tokens, int64_t k,
+                                int32_t* kind, const int32_t* owners, bool allow_q8,
+                                bool serial_fallback, const uint8_t* cold, uint64_t bytes) {
+    DispatchResult result;
+    const int64_t n = tokens * k;
+    static thread_local std::vector<int32_t> rank, mask;
+    rank.resize(size_t(n));
+    mask.resize(size_t(n));
+    int32_t cpu = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (kind[i] != -1) continue;
+        int64_t j = 0;
+        while (j < i && (kind[j] != -1 || ids[j] != ids[i])) ++j;
+        if (j == i) {
+            ++cpu;
+            if (cold && cold[i]) ++result.cpu_cold;
+        }
+    }
+    for (size_t a = 0; a < agents.size(); ++a) {
+        auto* ag = agents[a];
+        int32_t reads = 0, warm = 0;
+        // Repeated routes share one rank. Negative ranks put cold experts first.
+        for (int64_t i = 0; i < n; ++i) {
+            if (owners[i] != int32_t(a)) continue;
+            int64_t j = 0;
+            while (j < i && (owners[j] != owners[i] || ids[j] != ids[i])) ++j;
+            if (j < i) rank[i] = rank[j];
+            else if (cold && cold[i]) rank[i] = -(++reads);
+            else rank[i] = ++warm;
+        }
+        const int32_t total = reads + warm;
+        if (!total) continue;
+        const int32_t send = ctrl ? ctrl->dispatch_count(a, total, cpu, reads, result.cpu_cold, bytes,
+                                                         serial_fallback) : total;
+        int32_t entries = 0, gated = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            mask[i] = -1;
+            if (owners[i] != int32_t(a)) continue;
+            if ((rank[i] < 0 ? -rank[i] : reads + rank[i]) <= send) {
+                mask[i] = 3;
+                ++entries;
+            } else {
+                kind[i] = -1;
+                ++gated;
+            }
+        }
+        if (gated) {
+            result.gated += gated;
+            ctrl->record_gated(gated);
+        }
+        const bool launched = send && ag && ag->launch(layer, x, ids, tokens, k, mask.data(), allow_q8);
+        if (launched) result.launched += entries;
+        else if (send) {
+            for (int64_t i = 0; i < n; ++i)
+                if (mask[i] == 3) kind[i] = -1;
+        }
+        cpu += total - (launched ? send : 0);
+        result.cpu_cold += std::max(0, reads - (launched ? send : 0));
+    }
+    return result;
+}
+
 bool TierController::should_dispatch_agent(size_t agent_idx,
                                            int32_t n_agent_distinct,
                                            int32_t n_cpu_distinct,
@@ -529,8 +636,7 @@ bool TierController::should_dispatch_agent(size_t agent_idx,
         gated_streak_[agent_idx] = 0;
         return true;
     }
-    ++gated_rounds_;
-    gated_entries_ += uint64_t(n_agent_entries > 0 ? n_agent_entries : n_agent_distinct);
+    record_gated(n_agent_entries > 0 ? n_agent_entries : n_agent_distinct);
     return false;
 }
 

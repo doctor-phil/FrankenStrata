@@ -11009,7 +11009,7 @@ private:
                 // OVERLAPPED EXECUTION: Foreign FrankenStrata GPU agent(s) + CPU RAM experts + Primary VRAM experts!
                 if (franken_on) {
                     n_franken = franken_adapter_.dispatch_layer(
-                        ip, hybrid_.h_x(), h_ids, B, c_.top_k, franken_kind_.data(), false);
+                        ip, hybrid_.h_x(), h_ids, B, c_.top_k, franken_kind_.data(), false, /*serial_fallback=*/true);
                 }
                 if (!cpu_jobs.empty()) {
                     hybrid_.pool().launch_async(&cpu_jobs, hybrid_.h_x(), hybrid_.h_y(), B, D, c_.inter);
@@ -11065,7 +11065,8 @@ private:
                 if (!cpu_jobs.empty()) {
                     hybrid_.pool().wait_and_reduce();
                 }
-                if (franken_on && n_franken > 0) {
+                if (franken_on && (n_franken > 0 ||
+                        std::find(franken_kind_.begin(), franken_kind_.end(), -1) != franken_kind_.end())) {
                     if (!have_host_y) {
                         std::memset(hybrid_.h_y(), 0, static_cast<size_t>(B) * D * sizeof(float));
                         have_host_y = true;
@@ -11084,19 +11085,26 @@ private:
                             } else if (salv || franken_kind_[static_cast<size_t>(p)] == -1) {
                                 const int eid = h_ids[p];
                                 const int di = model_->dir_index_of[ip * c_.n_experts + eid];
-                                if (di >= 0 && !expert_ram_bodies_[di].empty()) {
+                                if (di < 0) { err = "Inkling: missing fallback expert"; return false; }
+                                const auto started = franken::ipc::now_ns();
+                                std::vector<uint8_t> disk;
+                                uint32_t dn = dir[di].dn_offset;
+                                uint8_t gu_code = dir[di].gu_code_id, dn_code = dir[di].dn_code_id;
+                                const auto& ram = expert_ram_bodies_[di];
+                                if (ram.empty() && !read_expert_for_hip(di, disk, dn, gu_code, dn_code, err)) return false;
+                                {
                                     std::vector<float> tmp(static_cast<size_t>(D), 0.0f);
                                     strata::inkling2::eval_inkling2_expert(
-                                        expert_ram_bodies_[di].data(),
-                                        static_cast<strata::quant::sk::SkCode>(dir[di].gu_code_id),
-                                        static_cast<strata::quant::sk::SkCode>(dir[di].dn_code_id),
-                                        dir[di].dn_offset,
+                                        ram.empty() ? disk.data() : ram.data(),
+                                        static_cast<strata::quant::sk::SkCode>(gu_code),
+                                        static_cast<strata::quant::sk::SkCode>(dn_code), dn,
                                         hybrid_.h_x() + static_cast<size_t>(b) * D,
                                         static_cast<size_t>(D), static_cast<size_t>(c_.inter), tmp.data());
                                     const float rw = h_ws[p];
                                     float* dst = hybrid_.h_y() + static_cast<size_t>(b) * D;
                                     for (int d = 0; d < D; ++d) dst[d] += rw * tmp[static_cast<size_t>(d)];
                                 }
+                                franken_adapter_.controller().observe_cpu(1, double(franken::ipc::now_ns() - started) / 1e6);
                             }
                         }
                     }

@@ -38848,6 +38848,8 @@ int main(int argc, char** argv) {
                         (unsigned long long) franken_ctrl.miss_promotes(),
                         (unsigned long long) franken_ctrl.move_cost_rejected(),
                         franken_ctrl.cpu_model().a, franken_ctrl.cpu_model().b);
+            if (franken_ctrl.read_ms_per_mb() > 0.0)
+                std::printf("%-24s %.4f ms/MB exposed to CPU dispatch\n", "franken file reads", franken_ctrl.read_ms_per_mb());
             if (o.franken_primary_timing)
                 std::printf("%-24s %.4f ms per layer\n", "franken primary hits", franken_ctrl.primary_ms());
         }

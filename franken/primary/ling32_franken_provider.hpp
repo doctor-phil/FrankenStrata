@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -326,7 +327,7 @@ public:
 
         cur_n_launched_ = adapter_.dispatch_layer(
             cur_ml_, h_ah_.data(), h_ridx_.data(), n_tokens, cur_topk_,
-            h_kind_.data(), /*allow_q8_1=*/false);
+            h_kind_.data(), /*allow_q8_1=*/false, /*serial_fallback=*/true);
         agent_entries_ += uint64_t(cur_n_launched_);
     }
 
@@ -362,15 +363,19 @@ public:
             const int e = h_ridx_[size_t(p)];
             const size_t idx = size_t(cur_ml_) * size_t(n_exp_) + size_t(e);
             const auto& d = descs_[idx];
+            const auto started = ipc::now_ns();
             salvage_blob_.resize(size_t(d.body_bytes));
             std::string rerr;
-            if (salvage_reader_.pread_exact(salvage_blob_.data(), size_t(d.body_bytes), file_offs_[idx], rerr)) {
+            if (!salvage_reader_.pread_exact(salvage_blob_.data(), size_t(d.body_bytes), file_offs_[idx], rerr))
+                throw std::runtime_error("Ling: failed to read fallback expert: " + rerr);
+            {
                 strata::ling32::sk_transpose_x(h_ah_.data() + size_t(tok) * size_t(D_), D_, salvage_xT_ah_.data());
                 detail::l32_eval_expert_cpu(
                     salvage_blob_.data(), d, D_, I_, lim, clamp_after_silu_,
                     salvage_xT_ah_.data(), salvage_gu_.data(), salvage_act_.data(),
                     salvage_xT_act_.data(), h_ye_.data() + size_t(p) * size_t(D_));
             }
+            adapter_.controller().observe_cpu(1, double(ipc::now_ns() - started) / 1e6);
             h_kind_[size_t(p)] = 3;  // upload salvaged row into cd_ye_ below
         }
 

@@ -63,6 +63,17 @@ describe the ranking, and actual traffic depends on the prompt and cache sizes.
 The HIP and CUDA command line uses `--franken-hot-stride 8`, `4` or `2`.
 Omit it or use `0` for the original order.
 
+### Worker dispatch
+
+The shared scheduler tries each worker batch size, including zero. It picks
+the shortest predicted layer time and breaks ties in favor of fewer transfers.
+Repeated routes stay together. Workers report completion so unrelated host
+work does not inflate link time. Older workers use host timing. Inkling and
+Ling run local fallback after the worker finishes. Other engines overlap it.
+The HIP/CUDA verify path prioritizes staged file misses and tracks exposed
+read time separately in ms/MB. This estimate lasts one session. With the
+cost model off, all eligible work goes to the worker.
+
 For a timing experiment, enable `STRATA_VERIFY_PROFILE=1` on both runs.
 Add `--franken-primary-timing` on the second run to let the scheduler use
 the completed window's mean primary hit time per layer. Profiling changes

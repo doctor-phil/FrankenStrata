@@ -127,6 +127,7 @@ bool run_agent_loop(const AgentLoopConfig& cfg,
     caps.max_tokens_per_window = std::min(g.max_tokens, caps.max_tokens_per_window);
     caps.max_entries_per_window = std::min(g.max_entries, caps.max_entries_per_window);
     caps.vendor = uint32_t(backend.vendor());
+    caps.feature_flags |= wire::kCapCompletionTime;
     cb->caps = caps;
 
     // Start 10 ms heartbeat thread before transitioning out of Absent so the
@@ -462,6 +463,7 @@ bool run_agent_loop(const AgentLoopConfig& cfg,
                                         row_bytes);
                         }
                     }
+                    cb->completed_ns = ipc::now_ns();
                 });
                 const uint64_t tc2 = ipc::now_ns();
                 stats.commit_ms += double(tc2 - tc1) / 1e6;
