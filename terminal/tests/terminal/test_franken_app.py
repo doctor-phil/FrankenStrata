@@ -23,6 +23,7 @@ from franken.app.catalog import (
 )
 from franken.app.pool_planner import compile_pools_to_router_config
 from franken.app.studio import StudioController, StudioServer
+from franken.launcher.franken_launch import AgentLaunchSpec, build_agent_command, detect_engine_family
 from franken.launcher.ram_governor import (
     DEFAULT_RAM_LIMIT_PCT,
     clamp_ram_limit_pct,
@@ -110,6 +111,98 @@ def test_catalog_covers_all_strata_families_and_fit_rules():
     assert fit_nv_ok.fits and fit_nv_ok.primary_gpu_id == "cuda:0"
 
 
+@pytest.mark.parametrize("vendor,vram", [("hip", 24), ("cuda", 16)])
+def test_mixed_flash_next_requires_worker_primary_and_pack(tmp_path: Path, monkeypatch, vendor, vram):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("franken.app.studio.discover_gpus", lambda: [])
+    # Match the simulated 64 GiB machine passed to the launch planner below.
+    monkeypatch.setattr("franken.app.studio.system_memory_info",
+                        lambda: {"total_bytes": 64 * GIB, "used_bytes": 16 * GIB, "unified_memory": False})
+    ext = ".exe" if sys.platform.startswith("win") else ""
+    binaries = tmp_path / "engines" / vendor
+    binaries.mkdir(parents=True)
+    stock = binaries / ("strata" + ext)
+    stock.write_bytes(b"--expert-profile")
+    model = tmp_path / "models" / "unsloth-UD-IQ4_XS"
+    model.mkdir(parents=True)
+    shard = model / "Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00001.gguf"
+    shard.touch()
+    ctrl = StudioController(config_dir=tmp_path / "studio", repo_root=tmp_path)
+    ctrl.gpus = [{"id": vendor + ":0", "vendor": vendor, "index": 0, "vram_gib": vram},
+                 {"id": "sycl:0", "vendor": "sycl", "index": 0, "vram_gib": 32}]
+    key = "unsloth/UD-IQ4_XS"
+    pool = {"id": "pair", "gpus": [vendor + ":0", "sycl:0"], "primary_gpu": vendor + ":0",
+            "model_key": key, "context": 32768}
+
+    def refresh():
+        ctrl.local_engines = discover_local_engines([binaries], repo_root=tmp_path)
+        ctrl.local_models = discover_local_models([tmp_path / "models"])
+        return ctrl.evaluate_pools([pool])["pools"]["pair"]["models"][key]
+
+    def plan(settings):
+        cfg, _ = compile_pools_to_router_config(
+            [settings], gpus=ctrl.gpus, local_engines=ctrl.local_engines, local_models=ctrl.local_models,
+            cache_root=tmp_path, total_ram_bytes=64 * GIB, unified_memory=False, prepare_artifacts=False,
+        )
+        return cfg["models"][0]
+
+    assert refresh()["blocked"] == "Needs SYCL worker"
+    with pytest.raises(ValueError, match="franken-agent-sycl"):
+        plan(pool)
+    worker = binaries / "flash-next-sycl" / ("franken-agent-sycl" + ext)
+    worker.parent.mkdir()
+    worker.touch()
+    assert "worker support" in refresh()["blocked"]
+    assert "agent-sycl" not in ctrl.local_engines.get("q4-lite", {})
+    with pytest.raises(ValueError, match="--franken-agent"):
+        plan(pool)
+    primary = binaries / ("strata-franken" + ext)
+    primary.write_bytes(b"--franken-agent\0--franken-cost-model")
+    assert refresh()["blocked"] == "Needs prepared pack"
+    with pytest.raises(ValueError, match="prepare the Strata pack"):
+        plan(pool)
+    pack = tmp_path / "packs" / "unsloth-ud-iq4_xs"
+    (pack / "tokenizer").mkdir(parents=True)
+    for name in ("dense.bin", "index.txt", "native_experts.txt", "tokenizer/vocab.json"):
+        (pack / name).touch()
+    assert refresh()["ready_to_launch"]
+    entry = plan(pool)
+    args, mixed = entry["args"], entry["franken"]
+    assert entry["exe"] == str(primary)
+    assert args[args.index("--pack") + 1] == mixed["pack"] == str(pack)
+    assert args[args.index("--native") + 1] == mixed["native"] == str(shard)
+    assert Path(args[args.index("--expert-profile") + 1]).name == "expert-profile.bin"
+    assert mixed["agents"][0]["binary"] == str(worker)
+    monkeypatch.delenv("ONEAPI_DEVICE_SELECTOR", raising=False)
+    spec = AgentLaunchSpec(vendor="sycl", device_index=1, shm_name="test", binary=worker)
+    cmd, env, _ = build_agent_command(spec, pack_dir=str(pack), native_gguf=str(shard), platform_override="win32")
+    assert env["ONEAPI_DEVICE_SELECTOR"] == "level_zero:1"
+    assert "--device" not in cmd and cmd[cmd.index("--pack") + 1] == str(pack)
+    assert "--resident-budget-gib" in args
+    assert entry["tokenizer"] == str(pack / "tokenizer")
+    split = dict(pool, franken_hot_stride=4, optimize_cost_model=True)
+    assert not refresh()["can_share_hot_experts"]
+    assert "--franken-hot-stride" not in plan(split)["args"]
+    primary.write_bytes(b"--franken-agent\0--franken-cost-model\0--franken-hot-stride")
+    assert refresh()["can_share_hot_experts"]
+    assert "--franken-hot-stride" not in plan(pool)["args"]
+    profile_dir = tmp_path / "profiles"
+    profile_dir.mkdir(exist_ok=True)
+    (profile_dir / "pair-hw-profile.json").touch()
+    entry = plan(split)
+    assert "hw_profile" not in entry["franken"]
+    assert entry["args"][entry["args"].index("--franken-hot-stride") + 1] == "4"
+    profile = profile_dir / "pair-unsloth-UD-IQ4_XS-hw-profile.json"
+    profile.touch()
+    assert plan(split)["franken"]["hw_profile"] == str(profile)
+    with pytest.raises(ValueError, match="stride"):
+        plan(dict(pool, franken_hot_stride=3))
+    solo = plan(dict(pool, gpus=[vendor + ":0"]))
+    assert solo["exe"] == str(stock) and "franken" not in solo
+    assert plan(dict(split, gpus=[vendor + ":0"])) == solo
+
+
 def test_separate_intel_pool_uses_primary_and_prepared_pack(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
@@ -193,7 +286,7 @@ def test_three_gpu_custom_two_pool_compilation(tmp_path: Path):
     (eng_dir / "hy4-franken").mkdir(parents=True)
     (eng_dir / "hy4-franken" / "BUILD.json").write_text('{"backend": "hip"}\n', encoding="utf-8")
     for b in (f"strata-hy4{ext}", f"franken-agent-hy4-sycl{ext}", f"franken-agent-hy4-cpu{ext}"):
-        (eng_dir / "hy4-franken" / b).write_bytes(b"bin")
+        (eng_dir / "hy4-franken" / b).write_bytes(b"--franken-agent --franken-cost-model")
     (eng_dir / "inkling-cuda").mkdir(parents=True)
     (eng_dir / "inkling-cuda" / f"strata-inkling{ext}").write_bytes(b"bin")
 
@@ -294,7 +387,7 @@ def test_per_pool_cost_model_profiler_toggle_and_hw_profile_wiring(tmp_path: Pat
     eng_dir.mkdir(parents=True)
     (eng_dir / "BUILD.json").write_text('{"backend": "hip"}\n', encoding="utf-8")
     for b in (f"strata-hy4{ext}", f"franken-agent-hy4-sycl{ext}", f"franken-agent-hy4-cpu{ext}", f"franken-profile{ext}"):
-        (eng_dir / b).write_bytes(b"bin")
+        (eng_dir / b).write_bytes(b"--franken-agent --franken-cost-model")
 
     local_models = discover_local_models([models_dir])
     local_engines = discover_local_engines([tmp_path / "engines"], repo_root=tmp_path)
@@ -323,7 +416,7 @@ def test_per_pool_cost_model_profiler_toggle_and_hw_profile_wiring(tmp_path: Pat
 
     # Toggle ON before first run: still wires hw_profile path so EngineAdapter persists
     # online-learned cost-model curves on shutdown and reloads them next launch!
-    prof_file = tmp_path / "cache" / "profiles" / "pool-1-hw-profile.json"
+    prof_file = tmp_path / "cache" / "profiles" / "pool-1-hy4-SQ-64-hw-profile.json"
     cfg_first, warn_first = compile_pools_to_router_config(
         [{**base_pool, "optimize_cost_model": True}],
         gpus=gpus, local_models=local_models, local_engines=local_engines,
@@ -351,3 +444,59 @@ def test_install_scripts_present_and_well_formed():
         # Ensure zero machine-specific user paths leaked into repo installers.
         assert "C:\\Users\\Phil" not in txt
         assert "D:\\Strata-data" not in txt
+
+@pytest.mark.parametrize("engine", ["q4-lite", "hy4", "q36", "inkling", "ling32"])
+def test_worker_capabilities_and_model_profiles(tmp_path, engine, monkeypatch):
+    monkeypatch.delenv("ONEAPI_DEVICE_SELECTOR", raising=False)
+    from franken.app.pool_planner import pool_profile_path
+
+    ext = ".exe" if sys.platform.startswith("win") else ""
+    directory = tmp_path / (engine + "-hip")
+    directory.mkdir()
+    exe = directory / ("strata-" + engine + ext)
+    worker = directory / ("franken-agent-" + ("" if engine == "q4-lite" else engine + "-") + "sycl" + ext)
+    worker.touch()
+    exe.write_bytes(b"solo")
+    roles = discover_local_engines([directory], repo_root=tmp_path)[engine]
+    assert roles["hip"] == str(exe) and "mixed-hip" not in roles
+    exe.write_bytes(b"--franken-agent --franken-cost-model --franken-hot-stride")
+    roles = discover_local_engines([directory], repo_root=tmp_path)[engine]
+    assert roles["mixed-hip"] == roles["hot-stride-hip"] == str(exe)
+    assert roles["agent-sycl"] == str(worker)
+    model = next(m for m in CATALOG_BY_KEY.values() if m.engine == engine)
+    assert pool_profile_path(tmp_path, "p", model.key) != pool_profile_path(tmp_path, "p")
+    spec = AgentLaunchSpec(vendor="sycl", device_index=1, shm_name="unit", binary=worker)
+    cmd, env, _ = build_agent_command(spec, "model-or-pack", "native", engine=engine, platform_override="win32")
+    assert ("--pack" in cmd) == (engine == "q4-lite")
+    assert ("--model" in cmd) == (engine != "q4-lite")
+    if engine == "hy4":
+        assert cmd[cmd.index("--device") + 1] == "1"
+    else:
+        assert env["ONEAPI_DEVICE_SELECTOR"] == "level_zero:1"
+
+    weights = tmp_path / "model.strata"
+    devices = [dict(id=f"{v}:0", name=v, vendor=v, index=0, vram_gib=64) for v in ("hip", "sycl")]
+    pool = dict(id="p", gpus=["hip:0", "sycl:0"], primary_gpu="hip:0", model_key=model.key,
+                include_cpu=False, context=32768)
+    artifacts = dict(path=str(weights), downloaded=True,
+                     sidecars=dict(engram="engram", ple="ple", tokenizer_dir="tokenizer"))
+    cfg, _ = compile_pools_to_router_config(
+        [pool], gpus=devices, local_models={model.key: artifacts}, local_engines={engine: roles},
+        cache_root=tmp_path, log_dir=tmp_path, prepare_artifacts=False,
+        total_ram_bytes=256 * GIB, unified_memory=False)
+    entry = cfg["models"][0]
+    assert entry["exe"] == str(exe) and entry["franken"]["engine"] == engine
+    assert entry["franken"]["agents"][0]["binary"] == str(worker)
+    if engine == "q4-lite":
+        assert entry["franken"]["pack"] == entry["args"][entry["args"].index("--pack") + 1]
+    else:
+        assert entry["franken"]["native"] == str(weights)
+        assert "--expert-cache" not in entry["args"]
+
+
+@pytest.mark.parametrize("name,family", [
+    ("Inkling-2.strata", "inkling"), ("Inkling-2.gguf", "inkling"),
+    ("Ling-3.2.strata", "ling32"), ("Qwen3.6.strata", "q36"), ("Hy4.strata", "hy4"),
+])
+def test_auto_worker_family(name, family):
+    assert detect_engine_family("auto", ["--native", name]) == family

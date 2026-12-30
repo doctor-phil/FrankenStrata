@@ -19,6 +19,7 @@
 #include "franken/profiler/hw_profile.hpp"
 
 #include <algorithm>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -417,6 +418,22 @@ void test_cascade_swap_planner() {
     std::printf("[PASS] test_cascade_swap_planner\n");
 }
 
+void test_primary_fill_order() {
+    const fp::ExpertRanking ranks = {{0, 3}, {1, 2}, {0, 0}, {2, 4}, {1, 9}, {3, 1}, {2, 0}};
+    assert(fp::primary_fill_order({}, 2).empty());
+    assert(fp::primary_fill_order(ranks, 0) == ranks);
+    assert(fp::primary_fill_order(ranks, 8) == ranks);
+    const auto order = fp::primary_fill_order(ranks, 2);
+    assert((order == fp::ExpertRanking{{0, 3}, {0, 0}, {1, 9}, {2, 0}, {1, 2}, {2, 4}, {3, 1}}));
+    assert((fp::primary_fill_order(ranks, 4) ==
+            fp::ExpertRanking{{0, 3}, {1, 2}, {0, 0}, {1, 9}, {3, 1}, {2, 0}, {2, 4}}));
+    // A short primary fill should leave rank 5 ahead of the deferred rank 6.
+    fp::ExpertRanking remaining;
+    for (const auto& p : ranks)
+        if (std::find(order.begin(), order.begin() + 2, p) == order.begin() + 2) remaining.push_back(p);
+    assert((remaining == fp::ExpertRanking{{1, 2}, {2, 4}, {1, 9}, {3, 1}, {2, 0}}));
+}
+
 void test_online_cost_model_gating() {
     fc::TierController ctrl;
     // We don't need live shm pointers just to test the cost model math (1 dummy slot).
@@ -453,6 +470,12 @@ void test_online_cost_model_gating() {
     // 3. Parallel overlap (2 agent entries, 4 CPU misses):
     //    max(T_agent(2)=0.70, T_cpu(4)=1.02) = 1.02 < T_cpu(6)=1.52 -> DISPATCHED
     assert(ctrl.should_dispatch_agent(0, 2, 4));
+
+    // With the same CPU and worker costs, primary work can hide an otherwise slow worker.
+    auto overlap = ctrl;
+    assert(!overlap.should_dispatch_agent(0, 1, 0));
+    overlap.observe_primary(0.8);
+    assert(overlap.should_dispatch_agent(0, 1, 0));
 
     // 4. Cost model OFF bypasses gating even for tiny 1-entry batch
     ctrl.set_cost_model_enabled(false);
@@ -769,6 +792,7 @@ int main() {
     test_recommend_tier_plan_ordering();
     test_promote_demote_resync_over_shm();
     test_cascade_swap_planner();
+    test_primary_fill_order();
     test_online_cost_model_gating();
     test_cost_model_cold_start_spike_resilience();
     test_elastic_kv_eviction_cascade();

@@ -28,6 +28,11 @@ struct AgentSpec {
 // Parses "<shm_name>[,slots=N]" CLI argument into AgentSpec.
 bool parse_agent_spec(const std::string& arg, AgentSpec& out, std::string& err);
 
+// Defer every nth rank in the primary fill. AgentTier::open still walks the
+// original list, skipping actual primary hits, even after a short load.
+using ExpertRanking = std::vector<std::pair<int32_t, int32_t>>;
+ExpertRanking primary_fill_order(const ExpertRanking& ranked, size_t stride);
+
 class AgentTier {
 public:
     AgentTier() = default;

@@ -6501,6 +6501,19 @@ void Verifier::accumulate_profile_inner(const unsigned long long* stamps) {
     const ModelGeometry& g = *g_;
     const int64_t L = g.n_layers;
     auto at = [&](int64_t l, int i) { return stamps[(size_t) (l * kProfPer + i)]; };
+    // Stamps 19 and 20 bracket primary VRAM hits, before the wait for host rows.
+    // Reuse the profiler's completed copy. Never wait for a GPU from dispatch.
+    if (sink_.primary_hit_ns != nullptr) {
+        uint64_t total = 0, count = 0;
+        for (int64_t l = lb_; l < le_; ++l) {
+            const auto start = at(l, 19), end = at(l, 20);
+            if (start && end > start) {
+                total += end - start;
+                ++count;
+            }
+        }
+        if (count) sink_.primary_hit_ns->store(total / count, std::memory_order_relaxed);
+    }
     // D8: the derived columns below read stamps the hc-read kernels write themselves or the next
     // layer's first.  A slot no kernel stamped is 0 and its unsigned difference wrapped to ~1e19 ns -
     // which is why (gap)/head/hc0 printed ~1e14 ms per window.  A missing or out-of-order stamp now

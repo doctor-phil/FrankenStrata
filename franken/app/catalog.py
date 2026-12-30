@@ -11,9 +11,11 @@ discovers locally downloaded model files and engine binaries without hardcoded p
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import sys
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -941,7 +943,7 @@ def discover_local_models(
             size_gb = round(match_path.stat().st_size / 1e9, 2)
         except OSError:
             size_gb = m.download_gb
-        if m.engine == "flash-next" and parent.parent.name.lower() == "models":
+        if m.format == "gguf" and parent.parent.name.lower() == "models":
             # Strata stores prepared packs beside models, under the same tag.
             pack = parent.parent.with_name("packs") / parent.name.lower()
             required = ("dense.bin", "index.txt", "native_experts.txt", "tokenizer/vocab.json")
@@ -955,6 +957,14 @@ def discover_local_models(
             "sidecars": sidecars,
         }
     return results
+
+
+@lru_cache(maxsize=64)
+def _agent_flags(path: Path, size: int, mtime_ns: int) -> tuple[bool, bool]:
+    """Check the option names without executing a discovered binary or probing a GPU."""
+    with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        mixed = data.find(b"--franken-agent") >= 0 and data.find(b"--franken-cost-model") >= 0
+        return mixed, mixed and data.find(b"--franken-hot-stride") >= 0
 
 
 def discover_local_engines(
@@ -1047,6 +1057,7 @@ def discover_local_engines(
         f"strata-q36{ext}": ("q36",),
     }
 
+    candidates: list[tuple[str, str, Path]] = []
     for d in dirs:
         try:
             entries = list(d.iterdir())
@@ -1056,29 +1067,52 @@ def discover_local_engines(
             if not fp.is_file():
                 continue
             name = fp.name
+            q4 = "qwen4" in d.name.lower() or "q4" in d.name.lower()
             if name == f"strata-hy4-sycl{ext}":
                 _record("hy4", "sycl", fp)
+                candidates.append(("hy4", "sycl", fp))
+            elif name == f"strata-franken{ext}":
+                candidates.append(("q4-lite" if q4 else "flash-next", _infer_vendor(fp), fp))
             elif name in primary_names:
                 vendor = _infer_vendor(fp)
                 fams = primary_names[name]
-                # Distinguish qwen4-specific strata.exe from generic flash-next strata.exe when folder says qwen4/q4.
-                if name == f"strata{ext}" and ("qwen4" in str(d).lower() or "q4" in str(d).lower()):
-                    # A dedicated Qwen4 package takes precedence over the generic engine.
+                if name == f"strata{ext}" and q4:
+                    fams = ("q4-lite",)
                     discovered.setdefault("q4-lite", {})[vendor] = str(fp)
-                else:
-                    for fam in fams:
-                        _record(fam, vendor, fp)
+                for fam in fams:
+                    _record(fam, vendor, fp)
+                # A generic solo alias does not prove support for a second geometry.
+                candidates.append((fams[0], vendor, fp))
             elif name == f"franken-profile{ext}":
                 _record("profiler", "bin", fp)
-            elif name.startswith("franken-agent-"):
-                stem = name[:-4] if ext and name.lower().endswith(".exe") else name
-                parts = stem.split("-")  # e.g. franken-agent-hy4-sycl or franken-agent-sycl
-                if len(parts) == 3:
-                    vendor = parts[2]
-                    _record("flash-next", f"agent-{vendor}", fp)
+            elif name.startswith("franken-agent-") and name.endswith(ext):
+                stem = name[:-len(ext)] if ext else name
+                family, _, vendor = stem[len("franken-agent-"):].rpartition("-")
+                if vendor not in ("hip", "cuda", "sycl", "cpu", "metal"):
+                    continue
+                if family:
+                    _record(family, f"agent-{vendor}", fp)
+                elif q4:
                     _record("q4-lite", f"agent-{vendor}", fp)
-                elif len(parts) >= 4:
-                    fam = parts[2]
-                    vendor = parts[3]
-                    _record(fam, f"agent-{vendor}", fp)
+                else:
+                    _record("flash-next", f"agent-{vendor}", fp)
+                    if not d.name.lower().startswith("flash-next-"):
+                        _record("q4-lite", f"agent-{vendor}", fp)
+
+    # Probe only engines with a matching worker. Preserve the solo search order.
+    for family, vendor, path in candidates:
+        roles = discovered.get(family, {})
+        if f"mixed-{vendor}" in roles or not any(k.startswith("agent-") for k in roles):
+            continue
+        try:
+            stat = path.stat()
+            if not stat.st_size:
+                continue
+            mixed, split = _agent_flags(path, stat.st_size, stat.st_mtime_ns)
+            if mixed:
+                _record(family, f"mixed-{vendor}", path)
+            if split:
+                _record(family, f"hot-stride-{vendor}", path)
+        except (OSError, ValueError):
+            continue
     return discovered

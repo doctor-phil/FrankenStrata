@@ -1117,7 +1117,7 @@ class StrataEngine:
             if repo_root not in sys.path:
                 sys.path.insert(0, repo_root)
             from franken.launcher.franken_launch import (
-                AgentLaunchSpec, AgentSupervisor, LaunchPlan, build_primary_franken_args,
+                AgentLaunchSpec, AgentSupervisor, LaunchPlan, SINGLE_FILE_ENGINES, build_primary_franken_args,
             )
             fcfg = cfg["franken"]
             f_specs = []
@@ -1139,7 +1139,8 @@ class StrataEngine:
                 f_hy4 = (self.hy4_engine or hy4_kind.is_hy4(cfg)
                          or str(fcfg.get("engine", "")).lower() == "hy4"
                          or hy4_kind.is_hy4_model_path(f_native or f_model))
-                if f_hy4:
+                f_engine = "hy4" if f_hy4 else str(fcfg.get("engine") or "flash-next").lower()
+                if f_engine in SINGLE_FILE_ENGINES:
                     # The engine may use a prepared artifact; workers need the original transformer file.
                     f_pack = f_native or f_model or f_pack
                 f_plan = LaunchPlan(
@@ -1154,7 +1155,7 @@ class StrataEngine:
                 self._franken_sup = AgentSupervisor(
                     f_specs, pack_dir=str(f_pack), native_gguf=f_native,
                     bundle_dir=Path(fcfg["bundle_dir"]) if fcfg.get("bundle_dir") else None,
-                    engine="hy4" if f_hy4 else "flash-next",
+                    engine=f_engine,
                     wait_ms=int(fcfg.get("wait_ms", 300000 if f_hy4 else 180000)),
                     log_dir=Path(fcfg["log_dir"]) if fcfg.get("log_dir") else Path(str(log) + ".agents") if log else None,
                 )

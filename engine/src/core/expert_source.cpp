@@ -6383,6 +6383,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     // FrankenStrata: ring agent doorbells right after GpuPlanSink publish so Primary VRAM + Agent(s) + CPU overlap.
     if (use_franken) {
+        if (d.franken_controller && d.plan && d.plan->primary_hit_ns) {
+            const uint64_t ns = d.plan->primary_hit_ns->exchange(0, std::memory_order_relaxed);
+            if (ns) d.franken_controller->observe_primary(double(ns) / 1e6);
+        }
         int32_t fkind[kMaxWindowEntries];
         const bool single_agent = d.franken_agents.size() == 1;
 #if defined(STRATA_HAVE_Q4S)

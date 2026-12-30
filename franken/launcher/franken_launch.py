@@ -640,17 +640,14 @@ def detect_engine_family(engine: str, passthrough: Sequence[str]) -> str:
         return e
     model_arg = _extract_flag(passthrough, "--model") or _extract_flag(passthrough, "--native") or ""
     pack_arg = _extract_flag(passthrough, "--pack") or ""
-    low = model_arg.lower()
-    if low.endswith(".strata") and not pack_arg:
-        if "ling" in low:
-            return "ling32"
-        if "inkling" in low:
-            return "inkling"
-        if "hy4" in low:
-            return "hy4"
-        return "q4-lite"
-    if ("qwen3.6" in low or "qwen36" in low or "ornith" in low) and not pack_arg:
-        return "q36"
+    if not pack_arg:
+        low = Path(model_arg).name.lower()
+        for family, names in (("inkling", ("inkling",)), ("ling32", ("ling",)),
+                              ("hy4", ("hy4",)), ("q36", ("qwen3.6", "qwen36", "ornith"))):
+            if any(name in low for name in names):
+                return family
+        if low.endswith(".strata"):
+            return "q4-lite"
     if _extract_flag(passthrough, "--ple-gguf") or _extract_flag(passthrough, "--strata-experts"):
         return "q4-lite"
     return "flash-next"
@@ -722,6 +719,14 @@ def resolve_binary(
     return None, dict(os.environ)
 
 
+SINGLE_FILE_ENGINES = ("ling32", "inkling", "q36", "hy4")
+
+
+def agent_binary_name(engine: str, vendor: str) -> str:
+    family = f"{engine}-" if engine in SINGLE_FILE_ENGINES else ""
+    return f"franken-agent-{family}{vendor}"
+
+
 def build_agent_command(
     spec: AgentLaunchSpec,
     pack_dir: str,
@@ -737,11 +742,7 @@ def build_agent_command(
     """Builds the argv, env, and is_docker flag for one agent subprocess."""
     is_win = _is_windows(platform_override)
     is_mac = _is_macos(platform_override)
-    single_file_engines = ("ling32", "inkling", "q36", "hy4")
-    if engine in single_file_engines:
-        base_exe = f"franken-agent-{engine}-{spec.vendor}"
-    else:
-        base_exe = f"franken-agent-{spec.vendor}"
+    base_exe = agent_binary_name(engine, spec.vendor)
     exe_name = _exe_name(base_exe, platform_override)
     binary = spec.binary
     env = dict(os.environ)
@@ -769,7 +770,7 @@ def build_agent_command(
             if not has_sycl_rt:
                 use_docker = True
 
-    if engine in single_file_engines:
+    if engine in SINGLE_FILE_ENGINES:
         agent_args = ["--shm", spec.shm_name, "--model", pack_dir, "--wait-ms", str(wait_ms)]
     else:
         agent_args = ["--shm", spec.shm_name, "--pack", pack_dir, "--wait-ms", str(wait_ms)]
@@ -779,6 +780,9 @@ def build_agent_command(
         agent_args.extend(["--slots", str(spec.slots)])
     if spec.vendor in ("hip", "cuda") or (engine == "hy4" and spec.vendor == "sycl"):
         agent_args.extend(["--device", str(spec.device_index)])
+    elif is_win and spec.vendor == "sycl":
+        # This worker uses the default SYCL queue and has no --device option.
+        env.setdefault("ONEAPI_DEVICE_SELECTOR", f"level_zero:{spec.device_index}")
 
     if use_docker:
         cname = docker_container_name or f"franken_agent_{os.getpid()}_{spec.shm_name.lstrip('/')}"
@@ -1036,6 +1040,7 @@ def run_hardware_profiler(
     bundle_dir: Path | None = None,
     repo_root: Path = REPO_ROOT,
     quiet_stdout: bool = False,
+    engine: str = "flash-next",
 ) -> int:
     """Runs franken-profile against the planned agents and writes franken-hw-profile.json."""
     prof_bin, prof_env = resolve_binary("franken-profile", bundle_dir=bundle_dir, repo_root=repo_root)
@@ -1070,7 +1075,7 @@ def run_hardware_profiler(
         cmd.extend(["--agent", ps.shm_name])
 
     with AgentSupervisor(probe_specs, pack_dir=pack_dir, native_gguf=native_gguf,
-                         bundle_dir=bundle_dir, repo_root=repo_root):
+                         bundle_dir=bundle_dir, repo_root=repo_root, engine=engine):
         res = subprocess.run(
             cmd,
             env=prof_env,
@@ -1193,7 +1198,9 @@ def _collect_wrapper_launcher_flags(ns: argparse.Namespace) -> list[str]:
         flags.append("--docker-sycl")
     if ns.docker_image and ns.docker_image != "strata-sycl-dev:latest":
         flags.extend(["--docker-image", ns.docker_image])
-    if ns.hw_profile is not None and ns.hw_profile.is_file():
+    if getattr(ns, "profile", False):
+        flags.append("--profile")
+    if ns.hw_profile is not None and (ns.hw_profile.is_file() or getattr(ns, "profile", False)):
         flags.extend(["--hw-profile", str(ns.hw_profile.resolve())])
     if ns.cost_model:
         flags.extend(["--cost-model", ns.cost_model])
@@ -1404,11 +1411,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     pack_dir = _extract_flag(passthrough, "--pack")
-    if not pack_dir and engine_family in ("ling32", "inkling", "q36", "hy4"):
+    if not pack_dir and engine_family in SINGLE_FILE_ENGINES:
         pack_dir = _extract_flag(passthrough, "--model") or _extract_flag(passthrough, "--native")
     native_gguf = _extract_flag(passthrough, "--native")
 
-    if (ns.reprofile or ns.profile or ns.profile_only) and (ns.reprofile or not ns.hw_profile.is_file()):
+    if ns.profile_only and ns.hw_profile.is_file() and not ns.reprofile:
+        return 0
+    if engine_family in SINGLE_FILE_ENGINES and (ns.reprofile or ns.profile or ns.profile_only):
+        if ns.profile_only or ns.reprofile:
+            print("franken-profile needs a prepared pack. Use --profile during inference.", file=sys.stderr)
+            return 2
+        plan.profile_path = ns.hw_profile
+    elif (ns.reprofile or ns.profile or ns.profile_only) and (ns.reprofile or not ns.hw_profile.is_file()):
         if not pack_dir:
             print("franken-strata: --profile/--reprofile requires --pack <dir>", file=sys.stderr)
             return 2
@@ -1418,7 +1432,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             native_gguf=native_gguf,
             out_path=ns.hw_profile,
             bundle_dir=ns.bundle_dir,
-            quiet_stdout=not ns.profile_only,
+            quiet_stdout=not ns.profile_only, engine=engine_family,
         )
         if rc != 0:
             return rc
@@ -1449,7 +1463,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     if plan.agents and not pack_dir:
-        req_flag = "--model <.strata>" if engine_family == "ling32" else "--pack <dir>"
+        req_flag = "--model or --native" if engine_family in SINGLE_FILE_ENGINES else "--pack <dir>"
         print(f"franken-strata: multi-GPU launch requires {req_flag} so agents open the same model",
               file=sys.stderr)
         return 2

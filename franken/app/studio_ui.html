@@ -457,6 +457,7 @@ function renderPoolsGrid(){
     const fmtCtx = c => c >= 1048576 ? (c / 1048576) + 'M' : (c / 1024) + 'K';
     const curCtx = ctxOpts.includes(p.context) ? p.context : (selCat ? selCat.default_context : 32768);
     const isPooled = assignedObjs.length > 1 || !!p.include_cpu;
+    const onlineProfile = pe.models[p.model_key]?.online_profile;
     const profSummary = (STATE.profiles || {})[pid];
     const profRunning = STATE.profile_job && STATE.profile_job.running && STATE.profile_job.pool_id === pid;
     const profBadge = profRunning
@@ -464,7 +465,7 @@ function renderPoolsGrid(){
       : profSummary
         ? `<span class="pill green" title="${esc(profSummary.timestamp_utc || '')} — ${esc(profSummary.path)}">Saved profile (${profSummary.gpu_count} agent${profSummary.gpu_count===1?'':'s'})</span>`
         : p.optimize_cost_model
-          ? '<span class="pill blue">Auto-saves online learning on stop</span>'
+          ? (onlineProfile ? '<span class="pill blue">Saves on stop</span>' : '<span class="pill blue">No saved profile yet</span>')
           : '';
 
     return `<div class="pool-card">
@@ -493,14 +494,22 @@ function renderPoolsGrid(){
             ${ctxOpts.map(c=>`<option value="${c}" ${curCtx===c?'selected':''}>${fmtCtx(c)}</option>`).join('')}
           </select>
         </label>
+        ${pe.models[p.model_key]?.can_share_hot_experts ? `
+        <label title="Defer every Nth ranked expert to the worker at startup. Actual traffic varies.">
+          Frequent experts on worker (experimental)
+          <select onchange="setPoolField(${idx},'franken_hot_stride',+this.value)">
+            ${[[0,'Default'],[8,'12.5%'],[4,'25%'],[2,'50%']].map(([n,label])=>
+              `<option value="${n}" ${p.franken_hot_stride===n?'selected':''}>${label}</option>`).join('')}
+          </select>
+        </label>` : ''}
       </div>
 
       <div class="field-row" style="padding:6px 9px;background:var(--bg);border:1px solid var(--border);border-radius:7px">
-        <label title="Saves online-learned CPU/GPU latency curves to hw-profile.json on shutdown and reloads them next launch (works for every pooled engine including Hy4); optionally pre-calibrate with franken-profile">
+        <label title="Use a separate profile for this model and pool. Engines that support saving will update it at shutdown.">
           <input type="checkbox" ${p.optimize_cost_model?'checked':''} onchange="setPoolField(${idx},'optimize_cost_model',this.checked)">
-          Persist &amp; optimize cost model (<code>--franken-profile</code>)
+          Use model profile (<code>--franken-profile</code>)
         </label>
-        <button class="btn sm" ${profRunning?'disabled':''} onclick="runPoolProfiler('${esc(pid)}')" title="${isPooled?'Optional offline pre-calibration via franken-profile binary':'Applies when pooling 2+ GPUs or CPU worker'}">${profSummary?'Re-profile':'Run Profiler'}</button>
+        <button class="btn sm" ${onlineProfile?'hidden':''} ${profRunning?'disabled':''} onclick="runPoolProfiler('${esc(pid)}')" title="${isPooled?'Optional offline pre-calibration via franken-profile binary':'Applies when pooling 2+ GPUs or CPU worker'}">${profSummary?'Re-profile':'Run Profiler'}</button>
         ${profBadge}
         ${!isPooled && p.optimize_cost_model ? '<span class="sub">(applies when pooling 2+ devices)</span>' : ''}
       </div>

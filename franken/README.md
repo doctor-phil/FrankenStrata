@@ -43,6 +43,31 @@ automatic chunk selection and 329-token inference**. Neither run was a full
 CUDA worker was not compiled here, and this path does not provide Hy4 SYCL/Metal
 primary integration. See the main guide's Hy4 section for exact counters and limits.
 
+## Mixed pools in Studio
+
+Studio checks worker support for mixed pools. Unless you set a profile path,
+each pool and model gets its own profile. Hy4, Ling, Inkling and
+Qwen3.6 workers receive the original model file. Pack-based workers
+receive the same prepared pack and native file as the primary.
+Only primaries with ranked placement support show the stride option.
+
+For example, on Windows, put the Flash-Next HIP primary in
+`flash-next-hip/strata-franken.exe` and the Intel worker in
+`flash-next-sycl/franken-agent-sycl.exe`. Add their parent folder in Studio.
+
+Start with **Default**. When one GPU worker is active and the primary supports
+the experiment, **Frequent experts on worker** offers 12.5%, 25% and 50%.
+These defer every eighth, fourth or second ranked expert during the primary
+fill. The worker takes the highest ranks still available. The percentages
+describe the ranking, and actual traffic depends on the prompt and cache sizes.
+The HIP and CUDA command line uses `--franken-hot-stride 8`, `4` or `2`.
+Omit it or use `0` for the original order.
+
+For a timing experiment, enable `STRATA_VERIFY_PROFILE=1` on both runs.
+Add `--franken-primary-timing` on the second run to let the scheduler use
+the completed window's mean primary hit time per layer. Profiling changes
+the kernel path. Measure normal throughput separately with profiling off.
+
 ## Quick Verification Commands
 
 *Platforms: Linux · Windows · macOS*
