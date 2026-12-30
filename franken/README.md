@@ -43,7 +43,16 @@ automatic chunk selection and 329-token inference**. Neither run was a full
 CUDA worker was not compiled here, and this path does not provide Hy4 SYCL/Metal
 primary integration. See the main guide's Hy4 section for exact counters and limits.
 
-## Flash-Next mixed pools in Studio
+## Mixed pools in Studio
+
+Studio checks each primary for worker support before using it in a mixed
+pool. Solo pools keep their original engine. Profiles are scoped to the
+pool and model unless you set a profile path. Hy4, Ling, Inkling and
+Qwen3.6 workers receive the original model file. Pack-based workers
+receive the same prepared pack and native file as the primary.
+Only primaries with ranked placement support show the stride option.
+
+### Flash-Next example
 
 For one Flash-Next GGUF model on two cards, select the primary in the pool.
 Studio needs the prepared pack next to the model tree, the fork's primary

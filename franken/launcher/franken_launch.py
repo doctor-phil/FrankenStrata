@@ -722,6 +722,14 @@ def resolve_binary(
     return None, dict(os.environ)
 
 
+SINGLE_FILE_ENGINES = ("ling32", "inkling", "q36", "hy4")
+
+
+def agent_binary_name(engine: str, vendor: str) -> str:
+    family = f"{engine}-" if engine in SINGLE_FILE_ENGINES else ""
+    return f"franken-agent-{family}{vendor}"
+
+
 def build_agent_command(
     spec: AgentLaunchSpec,
     pack_dir: str,
@@ -737,11 +745,7 @@ def build_agent_command(
     """Builds the argv, env, and is_docker flag for one agent subprocess."""
     is_win = _is_windows(platform_override)
     is_mac = _is_macos(platform_override)
-    single_file_engines = ("ling32", "inkling", "q36", "hy4")
-    if engine in single_file_engines:
-        base_exe = f"franken-agent-{engine}-{spec.vendor}"
-    else:
-        base_exe = f"franken-agent-{spec.vendor}"
+    base_exe = agent_binary_name(engine, spec.vendor)
     exe_name = _exe_name(base_exe, platform_override)
     binary = spec.binary
     env = dict(os.environ)
@@ -769,7 +773,7 @@ def build_agent_command(
             if not has_sycl_rt:
                 use_docker = True
 
-    if engine in single_file_engines:
+    if engine in SINGLE_FILE_ENGINES:
         agent_args = ["--shm", spec.shm_name, "--model", pack_dir, "--wait-ms", str(wait_ms)]
     else:
         agent_args = ["--shm", spec.shm_name, "--pack", pack_dir, "--wait-ms", str(wait_ms)]
@@ -779,7 +783,7 @@ def build_agent_command(
         agent_args.extend(["--slots", str(spec.slots)])
     if spec.vendor in ("hip", "cuda") or (engine == "hy4" and spec.vendor == "sycl"):
         agent_args.extend(["--device", str(spec.device_index)])
-    elif is_win and engine == "flash-next" and spec.vendor == "sycl":
+    elif is_win and spec.vendor == "sycl":
         # This worker uses the default SYCL queue and has no --device option.
         env.setdefault("ONEAPI_DEVICE_SELECTOR", f"level_zero:{spec.device_index}")
 
@@ -1407,7 +1411,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     pack_dir = _extract_flag(passthrough, "--pack")
-    if not pack_dir and engine_family in ("ling32", "inkling", "q36", "hy4"):
+    if not pack_dir and engine_family in SINGLE_FILE_ENGINES:
         pack_dir = _extract_flag(passthrough, "--model") or _extract_flag(passthrough, "--native")
     native_gguf = _extract_flag(passthrough, "--native")
 
