@@ -3371,7 +3371,11 @@ struct Engine {
         }
         hy_cpu += n_cpu;
         hy_gpu += n_ent - n_cpu - n_peer - n_franken;
-        if (!jobs.empty()) pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
+        if (!jobs.empty()) {
+            const auto start = franken_on ? Clock::now() : t0;
+            pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
+            if (franken_on && !cpu_chk) franken_adapter.controller().observe_cpu(int(open.size()), ms_since(start));
+        }
         hy_cpu_ms += ms_since(t0);
         if (franken_on && n_franken > 0) {
             franken_salvaged.clear();

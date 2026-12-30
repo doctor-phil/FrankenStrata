@@ -136,7 +136,8 @@ public:
     // Choose how many distinct experts to dispatch. Each extra worker hit saves a
     // CPU job and, for the first agent_cold hits, a file read. Ties use fewer transfers.
     int32_t dispatch_count(size_t agent_idx, int32_t agent, int32_t cpu,
-                           int32_t agent_cold, int32_t cpu_cold, uint64_t blob_bytes);
+                           int32_t agent_cold, int32_t cpu_cold, uint64_t blob_bytes,
+                           bool serial_fallback = false);
     void observe_read(uint64_t bytes, double exposed_ms);
     double read_ms_per_mb() const { return read_ms_per_mb_; }
     void record_gated(int32_t entries) { ++gated_rounds_; gated_entries_ += entries; }
@@ -201,6 +202,16 @@ private:
     uint64_t miss_promotes_ = 0;
     uint64_t move_cost_rejected_ = 0;
 };
+
+struct DispatchResult {
+    int32_t launched = 0, gated = 0, cpu_cold = 0;
+};
+
+// Only worker candidates (kind 3) can move to CPU (-1). Preserve all other routes.
+DispatchResult dispatch_workers(TierController* ctrl, const std::vector<primary::AgentTier*>& agents,
+                                int64_t layer, const float* x, const int32_t* ids, int64_t tokens, int64_t k,
+                                int32_t* kind, const int32_t* owners, bool allow_q8,
+                                bool serial_fallback = false, const uint8_t* cold = nullptr, uint64_t bytes = 0);
 
 }  // namespace control
 }  // namespace franken
