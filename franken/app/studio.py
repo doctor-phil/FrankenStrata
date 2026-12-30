@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FrankenStrata Studio â€” Cross-OS flexible multi-pool launcher, model selector, and RAM governor UI.
+"""FrankenStrata Studio — Cross-OS flexible multi-pool launcher, model selector, and RAM governor UI.
 
 Works on Windows, Linux (Ubuntu/Debian/Arch/Fedora), and macOS (Apple Silicon) using
 Python's standard library only (zero Node/Electron/Tkinter dependency):
