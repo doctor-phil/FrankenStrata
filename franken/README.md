@@ -45,22 +45,15 @@ primary integration. See the main guide's Hy4 section for exact counters and lim
 
 ## Mixed pools in Studio
 
-Studio checks each primary for worker support before using it in a mixed
-pool. Solo pools keep their original engine. Profiles are scoped to the
-pool and model unless you set a profile path. Hy4, Ling, Inkling and
+Studio checks worker support for mixed pools. Unless you set a profile path,
+each pool and model gets its own profile. Hy4, Ling, Inkling and
 Qwen3.6 workers receive the original model file. Pack-based workers
 receive the same prepared pack and native file as the primary.
 Only primaries with ranked placement support show the stride option.
 
-### Flash-Next example
-
-For one Flash-Next GGUF model on two cards, select the primary in the pool.
-Studio needs the prepared pack next to the model tree, the fork's primary
-engine and a worker for the other card. On Windows, a separate
-`flash-next-hip/strata-franken.exe` can sit alongside the regular HIP
-package. Build it from the fork's `strata` target. Put the Intel worker
-in `flash-next-sycl/franken-agent-sycl.exe`. Add the parent folder in Studio.
-Keep the runtime library directories for both builds available.
+For example, on Windows, put the Flash-Next HIP primary in
+`flash-next-hip/strata-franken.exe` and the Intel worker in
+`flash-next-sycl/franken-agent-sycl.exe`. Add their parent folder in Studio.
 
 Start with **Default**. When one GPU worker is active and the primary supports
 the experiment, **Frequent experts on worker** offers 12.5%, 25% and 50%.
