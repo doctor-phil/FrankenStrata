@@ -23,6 +23,7 @@ from franken.app.catalog import (
 )
 from franken.app.pool_planner import compile_pools_to_router_config
 from franken.app.studio import StudioController, StudioServer
+from franken.launcher.franken_launch import AgentLaunchSpec, build_agent_command, detect_engine_family
 from franken.launcher.ram_governor import (
     DEFAULT_RAM_LIMIT_PCT,
     clamp_ram_limit_pct,
@@ -173,7 +174,6 @@ def test_mixed_flash_next_requires_worker_primary_and_pack(tmp_path: Path, monke
     assert args[args.index("--native") + 1] == mixed["native"] == str(shard)
     assert Path(args[args.index("--expert-profile") + 1]).name == "expert-profile.bin"
     assert mixed["agents"][0]["binary"] == str(worker)
-    from franken.launcher.franken_launch import AgentLaunchSpec, build_agent_command
     monkeypatch.delenv("ONEAPI_DEVICE_SELECTOR", raising=False)
     spec = AgentLaunchSpec(vendor="sycl", device_index=1, shm_name="test", binary=worker)
     cmd, env, _ = build_agent_command(spec, pack_dir=str(pack), native_gguf=str(shard), platform_override="win32")
@@ -449,7 +449,6 @@ def test_install_scripts_present_and_well_formed():
 def test_worker_capabilities_and_model_profiles(tmp_path, engine, monkeypatch):
     monkeypatch.delenv("ONEAPI_DEVICE_SELECTOR", raising=False)
     from franken.app.pool_planner import pool_profile_path
-    from franken.launcher.franken_launch import AgentLaunchSpec, build_agent_command
 
     ext = ".exe" if sys.platform.startswith("win") else ""
     directory = tmp_path / (engine + "-hip")
@@ -500,5 +499,4 @@ def test_worker_capabilities_and_model_profiles(tmp_path, engine, monkeypatch):
     ("Ling-3.2.strata", "ling32"), ("Qwen3.6.strata", "q36"), ("Hy4.strata", "hy4"),
 ])
 def test_auto_worker_family(name, family):
-    from franken.launcher.franken_launch import detect_engine_family
     assert detect_engine_family("auto", ["--native", name]) == family

@@ -693,10 +693,11 @@ class StudioController:
                 if not pack_arg:
                     raise ValueError(f"Prepare the Strata pack for {model.key} before profiling.")
             if model.engine == "q4-lite" and model.format == "strata":
-                tier = model.variant.split()[0].lower()
-                cand_pack = self.config_dir / "models" / "qwen4" / "main" / tier / "pack"
-                if cand_pack.is_dir():
-                    pack_arg = str(cand_pack)
+                tier = model.variant.split()[0]
+                root = self.config_dir / "models" / "qwen4" / "main" / tier.lower()
+                model_path, pack_arg = root / f"{tier}.gguf", str(root / "pack")
+                if not model_path.is_file() or not (root / "pack" / "native_experts.txt").is_file():
+                    raise ValueError(f"Prepare the Strata pack for {model.key} before profiling.")
 
             cmd = [
                 str(prof_bin),
