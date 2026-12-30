@@ -115,6 +115,9 @@ def test_mixed_flash_next_requires_worker_primary_and_pack(tmp_path: Path, monke
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("franken.app.studio.discover_gpus", lambda: [])
+    # Match the simulated 64 GiB machine passed to the launch planner below.
+    monkeypatch.setattr("franken.app.studio.system_memory_info",
+                        lambda: {"total_bytes": 64 * GIB, "used_bytes": 16 * GIB, "unified_memory": False})
     ext = ".exe" if sys.platform.startswith("win") else ""
     binaries = tmp_path / "engines" / vendor
     binaries.mkdir(parents=True)
