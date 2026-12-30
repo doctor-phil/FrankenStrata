@@ -493,3 +493,12 @@ def test_worker_capabilities_and_model_profiles(tmp_path, engine, monkeypatch):
     else:
         assert entry["franken"]["native"] == str(weights)
         assert "--expert-cache" not in entry["args"]
+
+
+@pytest.mark.parametrize("name,family", [
+    ("Inkling-2.strata", "inkling"), ("Inkling-2.gguf", "inkling"),
+    ("Ling-3.2.strata", "ling32"), ("Qwen3.6.strata", "q36"), ("Hy4.strata", "hy4"),
+])
+def test_auto_worker_family(name, family):
+    from franken.launcher.franken_launch import detect_engine_family
+    assert detect_engine_family("auto", ["--native", name]) == family
