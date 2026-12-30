@@ -631,7 +631,7 @@ bool AgentTier::launch(int64_t layer,
     ms_launch_ += double(t1 - t0) / 1e6;
     active_seq_ = seq;
     active_compact_out_ = compact_out;
-    launch_start_ns_ = t1;
+    launch_start_ns_ = t0;
     active_deadline_ns_ = t1 + budget_ns;
     launched_ = true;
     ++rounds_launched_;
@@ -653,7 +653,11 @@ bool AgentTier::finish(float* out, std::vector<int32_t>& salvaged_entries) {
     drain_error_acks();
 
     if (wr == fi::SlotWaitResult::Done) {
-        const uint64_t round_ns = tw1 - launch_start_ns_;
+        // Include packing, signalling and worker transfers. Exclude concurrent CPU work
+        // after the rows became ready. Older agents only support the host timestamp.
+        const uint64_t done = (caps_.feature_flags & fw::kCapCompletionTime)
+                                  ? seg_.control()->completed_ns : 0;
+        const uint64_t round_ns = (done >= launch_start_ns_ && done <= tw1 ? done : tw1) - launch_start_ns_;
         record_latency_ns(round_ns);
         consecutive_salvages_ = 0;
 
@@ -674,7 +678,7 @@ bool AgentTier::finish(float* out, std::vector<int32_t>& salvaged_entries) {
         }
         const uint64_t tc1 = fi::now_ns();
         ms_copy_ += double(tc1 - tw1) / 1e6;
-        last_round_ms_ = double(tc1 - launch_start_ns_) / 1e6;
+        last_round_ms_ = double(round_ns + (tc1 - tw1)) / 1e6;
         last_round_entries_ = int32_t(launched_entries_.size());
         last_round_distinct_ = active_distinct_;
         ++rounds_done_;

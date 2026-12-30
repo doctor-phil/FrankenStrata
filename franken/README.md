@@ -61,6 +61,25 @@ describe the ranking, and actual traffic depends on the prompt and cache sizes.
 The HIP and CUDA command line uses `--franken-hot-stride 8`, `4` or `2`.
 Omit it or use `0` for the original order.
 
+With the cost model on, the Flash-Next verify path chooses how many distinct
+experts to run on each worker. It tries each batch size, including zero, and
+minimizes the longest predicted time across the primary, worker and CPU.
+A tie sends fewer experts to the worker. This is a decision per worker and
+layer. It does not optimize all workers jointly.
+
+The worker reports when the output rows are ready. The primary learns the
+cost of packing, communication, compute and copying back the rows. It tracks
+CPU compute separately from time spent waiting for file reads. A worker
+gets first pick of experts that would need a staged read on the host.
+Repeated requests for the same expert stay together. The worker already
+holds the weights. Only inputs and results travel for these requests.
+Moving weights into a cache is a separate decision.
+
+The engine prints `franken file reads` in ms/MB after observing a staged
+miss. This estimate belongs to the session and stays out of saved CPU
+profiles. Older workers use the host's completion time. With the cost
+model off, all eligible work still goes to the worker.
+
 For a timing experiment, enable `STRATA_VERIFY_PROFILE=1` on both runs.
 Add `--franken-primary-timing` on the second run to let the scheduler use
 the completed window's mean primary hit time per layer. Profiling changes

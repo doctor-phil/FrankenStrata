@@ -133,6 +133,14 @@ public:
     bool should_dispatch_agent(size_t agent_idx, int32_t n_agent_distinct, int32_t n_cpu_distinct,
                                int32_t n_agent_entries = -1);
 
+    // Choose how many distinct experts to dispatch. Each extra worker hit saves a
+    // CPU job and, for the first agent_cold hits, a file read. Ties use fewer transfers.
+    int32_t dispatch_count(size_t agent_idx, int32_t agent, int32_t cpu,
+                           int32_t agent_cold, int32_t cpu_cold, uint64_t blob_bytes);
+    void observe_read(uint64_t bytes, double exposed_ms);
+    double read_ms_per_mb() const { return read_ms_per_mb_; }
+    void record_gated(int32_t entries) { ++gated_rounds_; gated_entries_ += entries; }
+
     // Online timing updates called after each layer completes (keyed on distinct experts).
     void observe_agent(size_t agent_idx, int32_t n_distinct, double elapsed_ms);
     void observe_cpu(int32_t n_distinct, double elapsed_ms);
@@ -180,6 +188,7 @@ private:
     std::vector<LinearLatencyModel> agent_models_;
     std::vector<double> seeded_c_move_ms_;
     double primary_ms_ = 0.0;
+    double read_ms_per_mb_ = 0.0;  // session-local, never exported as CPU compute
     int64_t primary_samples_ = 0;
     std::vector<uint32_t> gated_streak_;
 

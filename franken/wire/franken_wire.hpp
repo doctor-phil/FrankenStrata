@@ -184,6 +184,9 @@ struct Geometry {
 inline constexpr uint32_t kCapQ8_1Activations = 1u << 0;  // accepts pre-quantized q8_1 in x arena
 inline constexpr uint32_t kCapCompactRows     = 1u << 1;  // packs kind==3 rows contiguously [0..n_agent_entries)
 
+// Agent publishes its completion time before Done so a late host join does not inflate IPC latency.
+inline constexpr uint32_t kCapCompletionTime = 1u << 2;
+
 struct Caps {
     uint32_t max_tokens_per_window;
     uint32_t max_entries_per_window;
@@ -229,7 +232,11 @@ struct ControlBlock {
     // atomic): readers observe it only after agent_state != Absent, and the
     // state store that publishes it is release-ordered (§4.3).
     Caps caps;
+    // Uses the existing tail padding. One outstanding round per agent, synchronized by Done.
+    uint64_t completed_ns;
 };
+static_assert(sizeof(ControlBlock) == (offsetof(ControlBlock, caps) + sizeof(Caps) + 63) / 64 * 64,
+              "completion timestamp must preserve the control block layout");
 
 // ---------------------------------------------------------------------------
 // Descriptor slot (DESIGN §4.2). R = kRingSlots slots. The slot's variable

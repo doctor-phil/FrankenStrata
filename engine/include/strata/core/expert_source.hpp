@@ -947,6 +947,7 @@ public:
     /// Where an expert outside the GPU is now: 0 the RAM copy, 1 the files with its pages in the page cache, 2 the files, cold
     /// (Linux: four sampled pages; elsewhere 2).
     int tier_of(int64_t layer, int64_t expert) const;
+    bool needs_stage_read(int64_t layer, int64_t expert);
     uint64_t blob_bytes(int64_t layer) const {
         return layer >= 0 && (size_t) layer < layer_blob_bytes_.size() ? layer_blob_bytes_[(size_t) layer] : 0;
     }

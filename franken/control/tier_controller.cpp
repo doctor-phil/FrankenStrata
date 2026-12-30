@@ -386,6 +386,7 @@ void TierController::init(int32_t n_layers,
         }
     }
     primary_ms_ = 0.0;
+    read_ms_per_mb_ = 0.0;
     primary_samples_ = 0;
     gated_streak_.assign(agents.size(), 0u);
     gated_rounds_ = 0;
@@ -500,6 +501,42 @@ double TierController::agent_c_move_ms(size_t idx) const {
     return idx < seeded_c_move_ms_.size() ? seeded_c_move_ms_[idx] : 0.0;
 }
 
+void TierController::observe_read(uint64_t bytes, double exposed_ms) {
+    if (!bytes || !std::isfinite(exposed_ms) || exposed_ms < 0.0) return;
+    const double rate = exposed_ms * 1e6 / double(bytes);
+    read_ms_per_mb_ += (read_ms_per_mb_ > 0.0 ? 0.1 : 1.0) * (rate - read_ms_per_mb_);
+}
+
+int32_t TierController::dispatch_count(size_t idx, int32_t agent, int32_t cpu,
+                                       int32_t agent_cold, int32_t cpu_cold, uint64_t blob_bytes) {
+    if (agent <= 0 || !cost_model_enabled_ || idx >= agent_models_.size()) return agent;
+    const auto& worker = agent_models_[idx];
+    if (!worker.ready() || !cpu_model_.ready()) return agent;
+
+    // For a fixed count, sending cold experts first minimizes host I/O. Evaluate
+    // every feasible count, including no IPC and full dispatch. Reads hidden by
+    // the CPU pool have already been subtracted from the measured read cost.
+    const double read_ms = read_ms_per_mb_ * double(blob_bytes) / 1e6;
+    auto finish_ms = [&](int32_t sent) {
+        const int32_t reads = cpu_cold + std::max(0, agent_cold - sent);
+        const double host = cpu_model_.predict(cpu + agent - sent) + reads * read_ms;
+        return std::max({primary_ms_, worker.predict(sent), host});
+    };
+    int32_t best = 0;
+    double fastest = finish_ms(0);
+    for (int32_t sent = 1; sent <= agent; ++sent) {
+        const double ms = finish_ms(sent);
+        if (ms < fastest) {
+            fastest = ms;
+            best = sent;
+        }
+    }
+    // Keep sampling a gated link so a transient slowdown does not lock it out.
+    if (best == 0 && ++gated_streak_[idx] < 16) return 0;
+    gated_streak_[idx] = 0;
+    return best ? best : agent;
+}
+
 bool TierController::should_dispatch_agent(size_t agent_idx,
                                            int32_t n_agent_distinct,
                                            int32_t n_cpu_distinct,
@@ -529,8 +566,7 @@ bool TierController::should_dispatch_agent(size_t agent_idx,
         gated_streak_[agent_idx] = 0;
         return true;
     }
-    ++gated_rounds_;
-    gated_entries_ += uint64_t(n_agent_entries > 0 ? n_agent_entries : n_agent_distinct);
+    record_gated(n_agent_entries > 0 ? n_agent_entries : n_agent_distinct);
     return false;
 }
 
